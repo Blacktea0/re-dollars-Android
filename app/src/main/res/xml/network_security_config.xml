@@ -1,45 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!--
-  Certificate pinning (NSC + OkHttp in AppModule.kt).
-
-  Strategy: as a third-party client we do not control *.ry.mk / auth.ry.mk and get no
-  notice of leaf rotations. Prefer long-lived intermediates (LE YE1/YE2, GTS WE1)
-  plus the GTS Root R4 backup;
-  leaf pins only where still useful (bgm) and never as the sole pin for hosts we
-  don't operate. This shared pin-set is a superset of all AppModule host pins.
-
-  See docs/certificate-pinning.md.
--->
 <network-security-config>
     <base-config cleartextTrafficPermitted="false">
         <trust-anchors>
             <certificates src="system" />
         </trust-anchors>
     </base-config>
-    <domain-config cleartextTrafficPermitted="false">
-        <domain includeSubdomains="true">rd.ry.mk</domain>
-        <domain includeSubdomains="true">up.ry.mk</domain>
-        <domain includeSubdomains="true">auth.ry.mk</domain>
-        <domain includeSubdomains="true">lsky.ry.mk</domain>
-        <domain includeSubdomains="true">bgm.tv</domain>
-        <domain includeSubdomains="true">bangumi.tv</domain>
-        <domain includeSubdomains="true">chii.in</domain>
-        <domain includeSubdomains="true">lain.bgm.tv</domain>
-        <pin-set>
-            <!-- YE1 intermediate (durable backup for all LE Gen-Y hosts) -->
-            <pin digest="SHA-256">brzvtCELCIZUo4sD/qPX0ccRtPsd3DY6RfmxpOU9oB4=</pin>
-            <!-- YE2 intermediate (LE picks YE1/YE2 at random; pin both) -->
-            <pin digest="SHA-256">s/tdAOmUzd8syaTuqfgGvFcn6DzA5Cmb+Vby1ST+U3Y=</pin>
-            <!-- Google Trust Services WE1 intermediate (up.ry.mk since 2026-11; backup for rd/auth) -->
-            <pin digest="SHA-256">kIdp6NNEd8wsugYyyIYFsi1ylMCED3hZbSR8ZFsa/A4=</pin>
-            <!-- GTS Root R4 (self-signed and GlobalSign cross-signed share this key) -->
-            <pin digest="SHA-256">mEflZT5enoR1FuXLgYYGqnVEoZvmf9c2bVBpiOjYQ0c=</pin>
-            <!-- ZeroSSL ECC DV SSL CA 2 (rd.ry.mk since 2026-12-02; notAfter 2035-09-23) -->
-            <pin digest="SHA-256">xwyjb5aN7tSRWj02XSZa2cKGLxXLdKHUBfLT/7twjhQ=</pin>
-            <!-- Sectigo Public Server Authentication Root E46 (ZeroSSL chain backup; notAfter 2038-01-18) -->
-            <pin digest="SHA-256">sLVjNUaFYfW7n6EtgBeEpjOlcnBdNPMrZDRF36iwBdE=</pin>
-            <!-- bgm.tv / lain.bgm.tv leaf (transitional; no longer the live leaf, YE2 still matches) -->
-            <pin digest="SHA-256">eTHuRU78dJxZftsRBfCUU0cRPMW/iJKDCgMLoZkQerE=</pin>
-        </pin-set>
-    </domain-config>
 </network-security-config>

@@ -53,15 +53,10 @@ one-time login via [rymk-auth](https://auth.ry.mk) obtains a backend JWT, needed
 edit/delete, read state, uploads, and push registration. See §3 of the spec for details.
 
 
-## Certificate pinning
+## TLS
 
-TLS pins prefer long-lived Let's Encrypt **YE1/YE2 intermediates** for backend hosts we do not
-control (so routine leaf rotation does not break the app). See
-[docs/certificate-pinning.md](docs/certificate-pinning.md). Verify locally with:
-
-```bash
-python3 tools/verify-certificate-pins.py
-```
+HTTPS and WSS use system CAs and standard hostname checks without SPKI pins.
+See [TLS policy and monitoring](docs/certificate-pinning.md).
 
 ## Architecture
 

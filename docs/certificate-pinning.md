@@ -1,78 +1,17 @@
-# Certificate pinning
+# 第三方服务证书轮换排障
 
-This app pins TLS certificates with **OkHttp `CertificatePinner`** (`AppModule.kt`) and Android
-**Network Security Config** (`network_security_config.xml`). NSC uses one shared pin-set that is a
-**superset** of every host’s OkHttp pins — that is intentional and correct.
+## 故障原因
 
-## Strategy (third-party client)
+旧版在 OkHttp 和 Android 网络安全配置中都固定了公钥。证书续期沿用原公钥，或新链仍命中已配置的中间证书时，连接可以继续。第三方更换 CA 或切换到未覆盖的证书链时，即使系统信任新证书，旧客户端也可能断连。补一张叶子证书只能暂时覆盖某条链。
 
-We do **not** operate `rd.ry.mk`, `up.ry.mk`, `auth.ry.mk`, or `lsky.ry.mk`, and we get **no advance notice** of
-leaf rotations **or CA switches** (in 2026-11 `up.ry.mk` moved from Let’s Encrypt YE1/YE2 to
-Google Trust Services WE1 without warning). Therefore:
+## v1.7.6 起的维护规则
 
-| Hosts | What we pin | Why |
-| --- | --- | --- |
-| `rd.ry.mk`, `up.ry.mk`, `auth.ry.mk`, `lsky.ry.mk` | **LE YE1 + YE2, GTS WE1 + GTS Root R4, ZeroSSL ECC DV SSL CA 2 + Sectigo E46** (no leaf) | Survives leaf rotation; LE randomly picks YE1/YE2; GTS pins cover a switch to Google Trust Services (up.ry.mk / lsky.ry.mk); ZeroSSL / Sectigo E46 cover rd.ry.mk's 2026-12-02 CA switch |
-| `bgm.tv`, `lain.bgm.tv` | Transitional leaf + YE1 + YE2 | The 1.4.x leaf pin no longer matches; YE2 still matches and covers LE intermediate choice |
+- HTTPS 和 WSS 采用系统 CA、有效期和主机名校验，继续禁止明文。放弃钉扎对可信 CA 误签的额外防护，避免第三方换链迫使用户升级。旧版需更新一次才能生效。APK 安装签名独立，保持原签名密钥。
+- 合并上游改动时同时检查 AppModule.kt 和 network_security_config.xml。不要为第三方站点重新写死公钥，也不要信任所有证书、忽略主机名或跳过 WebView 证书错误。
+- 发布前运行 `python3 tools/verify-certificate-pins.py` 离线检查配置。保留旧脚本名以兼容 CI。联网检查加 `--check-expiry --json`，检查八个域名及 14 天内到期提醒。联网结果不阻断发布。
 
-**Never** pin Let’s Encrypt **leaf** SPKIs as the required match for hosts you do not control.
-Leaves rotate every ~60–90 days. OkHttp accepts a connection if **any** certificate in the
-presented chain matches a configured pin, so intermediate pins are enough.
+## 再次断连时
 
-Official intermediates (verify pins from these PEMs before changing code):
+先记录域名、系统版本和错误。连接超时先比较不同网络、DNS 和代理；握手失败再查设备时间、主机名、证书链和系统根证书。CI 与旧手机的信任库可能不同。旧工作流告警若仍写着 pin mismatch，以 JSON 明细为准，不要据此直接补钉或发版。
 
-- [YE1](https://letsencrypt.org/certs/gen-y/int-ye1.pem)
-- [YE2](https://letsencrypt.org/certs/gen-y/int-ye2.pem)
-- [GTS WE1](https://i.pki.goog/we1.crt) — `kIdp6NNEd8wsugYyyIYFsi1ylMCED3hZbSR8ZFsa/A4=` (notAfter 2029-02-20)
-- [GTS Root R4](https://i.pki.goog/r4.crt) — `mEflZT5enoR1FuXLgYYGqnVEoZvmf9c2bVBpiOjYQ0c=` (self-signed and
-  GlobalSign cross-signed R4 share the key, so one SPKI pin covers both chains)
-- ZeroSSL ECC DV SSL CA 2 — `xwyjb5aN7tSRWj02XSZa2cKGLxXLdKHUBfLT/7twjhQ=` (notAfter 2035-09-23; issuer is Sectigo Public Server Authentication Root E46). Captured from the live `rd.ry.mk` chain on 2026-12-02.
-- Sectigo Public Server Authentication Root E46 — `sLVjNUaFYfW7n6EtgBeEpjOlcnBdNPMrZDRF36iwBdE=` (notAfter 2038-01-18; presented as a cross-sign under USERTrust ECC Certification Authority)
-
-Compute a pin: `openssl x509 -in cert.pem -pubkey -noout | openssl pkey -pubin -outform DER | openssl dgst -sha256 -binary | base64`
-
-## When to dual-pin
-
-Dual-pin means shipping an app build that temporarily includes **both** the old and the new
-**intermediate** SPKI while a known Let’s Encrypt intermediate migration is underway (rare).
-
-That dual-pin window is something **this fork** controls when cutting an APK — it is **not**
-coordination with `*.ry.mk` server operators (we cannot change their ACME config or ask them to
-wait).
-
-Typical intermediate migration:
-
-1. Detect new intermediate via `tools/verify-certificate-pins.py` / pin-watch CI.
-2. Add the new intermediate pin alongside the old one; ship an APK ASAP.
-3. After enough users update (or old intermediate is fully retired), remove the obsolete pin in a
-   later release.
-
-## Verifying pins locally
-
-```bash
-python3 tools/verify-certificate-pins.py
-python3 tools/verify-certificate-pins.py --check-expiry
-python3 tools/verify-certificate-pins.py --json
-```
-
-Pass criteria per host:
-
-1. Live chain matches **at least one** AppModule pin.
-2. NSC pin-set contains **all** AppModule pins for that host (extra NSC pins OK).
-
-## CI and monitoring
-
-| Workflow | When | What |
-| --- | --- | --- |
-| `verify-pins.yml` | PR + push to `main` | Fail the job if pins drift vs live chain |
-| `release.yml` | Before `assembleRelease` | Same verifier — a tag cannot ship with stale pins |
-| `pin-watch.yml` | Cron (Mon 01:00 UTC ≈ 09:00 HKT) | `--check-expiry`; opens/updates a `certificate-pins` issue on failure |
-
-On pin-watch / verifier failure: update `AppModule.kt` + `network_security_config.xml`, bump
-version, tag a release, and push the APK so users can update.
-
-## How you see failures
-
-- **PR / main push:** red “Verify certificate pins” check.
-- **Release tag:** release job fails before building the APK.
-- **Scheduled watch:** failed workflow run and/or GitHub Issue labeled `certificate-pins`.
+参考 [Android TLS 指南](https://developer.android.com/privacy-and-security/security-ssl)。

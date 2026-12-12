@@ -15,7 +15,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import mk.ry.redollars.data.db.AppDatabase
 import mk.ry.redollars.data.db.MessageDao
-import okhttp3.CertificatePinner
 import okhttp3.OkHttpClient
 import java.util.concurrent.TimeUnit
 import javax.inject.Qualifier
@@ -30,81 +29,14 @@ annotation class ApplicationScope
 @InstallIn(SingletonComponent::class)
 object AppModule {
 
-    /**
-     * Certificate pinning strategy (third-party client — we do not control *.ry.mk / auth.ry.mk):
-     *
-     * - Prefer long-lived CA **intermediates** (Let's Encrypt YE1 / YE2, Google Trust Services
-     *   WE1) with the issuing **root** as a backup (GTS Root R4). OkHttp accepts a
-     *   connection if ANY cert in the presented chain matches a pin, so intermediate pins
-     *   survive routine leaf rotations without an app update.
-     * - Do **not** pin LE leaf SPKIs for hosts we do not operate; leaves rotate every ~60–90
-     *   days with no advance notice to us.
-     * - Dual-pin (old+new intermediate) only when *we* ship an app during a known LE
-     *   intermediate migration — never as coordination with server owners.
-     * - bgm.tv / lain.bgm.tv: keep the current leaf + YE1 (still matching), plus YE2 as a
-     *   durable backup for LE's random intermediate selection.
-     *
-     * Keep OkHttp host pins and [network_security_config.xml] conceptually in sync: NSC may
-     * use one shared pin-set that is a **superset** of all pins here.
-     *
-     * See docs/certificate-pinning.md.
-     */
+    // Third-party issuers can rotate. Keep platform trust and OkHttp hostname checks.
     @Provides
     @Singleton
     fun provideOkHttp(): OkHttpClient {
-        // Pins must be string literals (tools/verify-certificate-pins.py parses .add(...)).
-        // YE1: brzvtCELCIZUo4sD/qPX0ccRtPsd3DY6RfmxpOU9oB4=
-        // YE2: s/tdAOmUzd8syaTuqfgGvFcn6DzA5Cmb+Vby1ST+U3Y=  (letsencrypt.org/certs/gen-y/int-ye2.pem)
-        // GTS WE1: kIdp6NNEd8wsugYyyIYFsi1ylMCED3hZbSR8ZFsa/A4=  (i.pki.goog/we1.crt, notAfter 2029-02-20)
-        // GTS Root R4: mEflZT5enoR1FuXLgYYGqnVEoZvmf9c2bVBpiOjYQ0c=  (i.pki.goog/r4.crt; same key as the GlobalSign cross-signed R4)
-        // ZeroSSL ECC DV SSL CA 2: xwyjb5aN7tSRWj02XSZa2cKGLxXLdKHUBfLT/7twjhQ=  (notAfter 2035-09-23)
-        // Sectigo Public Server Authentication Root E46: sLVjNUaFYfW7n6EtgBeEpjOlcnBdNPMrZDRF36iwBdE=  (notAfter 2038-01-18)
-        val pinner = CertificatePinner.Builder()
-            // Backend hosts we do not control: LE YE1 + YE2, plus Google Trust Services
-            // WE1 + GTS Root R4, plus ZeroSSL ECC DV SSL CA 2 + Sectigo E46 (rd.ry.mk
-            // switched to ZeroSSL on 2026-12-02; the same backups are applied to all
-            // *.ry.mk hosts so a future CA switch does not brick the app).
-            // lsky.ry.mk serves uploaded listen-together audio.
-            .add("rd.ry.mk", "sha256/brzvtCELCIZUo4sD/qPX0ccRtPsd3DY6RfmxpOU9oB4=")
-            .add("rd.ry.mk", "sha256/s/tdAOmUzd8syaTuqfgGvFcn6DzA5Cmb+Vby1ST+U3Y=")
-            .add("rd.ry.mk", "sha256/kIdp6NNEd8wsugYyyIYFsi1ylMCED3hZbSR8ZFsa/A4=")
-            .add("rd.ry.mk", "sha256/mEflZT5enoR1FuXLgYYGqnVEoZvmf9c2bVBpiOjYQ0c=")
-            .add("rd.ry.mk", "sha256/xwyjb5aN7tSRWj02XSZa2cKGLxXLdKHUBfLT/7twjhQ=")
-            .add("rd.ry.mk", "sha256/sLVjNUaFYfW7n6EtgBeEpjOlcnBdNPMrZDRF36iwBdE=")
-
-            .add("up.ry.mk", "sha256/brzvtCELCIZUo4sD/qPX0ccRtPsd3DY6RfmxpOU9oB4=")
-            .add("up.ry.mk", "sha256/s/tdAOmUzd8syaTuqfgGvFcn6DzA5Cmb+Vby1ST+U3Y=")
-            .add("up.ry.mk", "sha256/kIdp6NNEd8wsugYyyIYFsi1ylMCED3hZbSR8ZFsa/A4=")
-            .add("up.ry.mk", "sha256/mEflZT5enoR1FuXLgYYGqnVEoZvmf9c2bVBpiOjYQ0c=")
-            .add("up.ry.mk", "sha256/xwyjb5aN7tSRWj02XSZa2cKGLxXLdKHUBfLT/7twjhQ=")
-            .add("up.ry.mk", "sha256/sLVjNUaFYfW7n6EtgBeEpjOlcnBdNPMrZDRF36iwBdE=")
-
-            .add("auth.ry.mk", "sha256/brzvtCELCIZUo4sD/qPX0ccRtPsd3DY6RfmxpOU9oB4=")
-            .add("auth.ry.mk", "sha256/s/tdAOmUzd8syaTuqfgGvFcn6DzA5Cmb+Vby1ST+U3Y=")
-            .add("auth.ry.mk", "sha256/kIdp6NNEd8wsugYyyIYFsi1ylMCED3hZbSR8ZFsa/A4=")
-            .add("auth.ry.mk", "sha256/mEflZT5enoR1FuXLgYYGqnVEoZvmf9c2bVBpiOjYQ0c=")
-            .add("auth.ry.mk", "sha256/xwyjb5aN7tSRWj02XSZa2cKGLxXLdKHUBfLT/7twjhQ=")
-            .add("auth.ry.mk", "sha256/sLVjNUaFYfW7n6EtgBeEpjOlcnBdNPMrZDRF36iwBdE=")
-
-            .add("lsky.ry.mk", "sha256/brzvtCELCIZUo4sD/qPX0ccRtPsd3DY6RfmxpOU9oB4=")
-            .add("lsky.ry.mk", "sha256/s/tdAOmUzd8syaTuqfgGvFcn6DzA5Cmb+Vby1ST+U3Y=")
-            .add("lsky.ry.mk", "sha256/kIdp6NNEd8wsugYyyIYFsi1ylMCED3hZbSR8ZFsa/A4=")
-            .add("lsky.ry.mk", "sha256/mEflZT5enoR1FuXLgYYGqnVEoZvmf9c2bVBpiOjYQ0c=")
-            .add("lsky.ry.mk", "sha256/xwyjb5aN7tSRWj02XSZa2cKGLxXLdKHUBfLT/7twjhQ=")
-            .add("lsky.ry.mk", "sha256/sLVjNUaFYfW7n6EtgBeEpjOlcnBdNPMrZDRF36iwBdE=")
-            // Bangumi: current leaf + YE1/YE2
-            .add("bgm.tv", "sha256/eTHuRU78dJxZftsRBfCUU0cRPMW/iJKDCgMLoZkQerE=")
-            .add("bgm.tv", "sha256/brzvtCELCIZUo4sD/qPX0ccRtPsd3DY6RfmxpOU9oB4=")
-            .add("bgm.tv", "sha256/s/tdAOmUzd8syaTuqfgGvFcn6DzA5Cmb+Vby1ST+U3Y=")
-            .add("lain.bgm.tv", "sha256/eTHuRU78dJxZftsRBfCUU0cRPMW/iJKDCgMLoZkQerE=")
-            .add("lain.bgm.tv", "sha256/brzvtCELCIZUo4sD/qPX0ccRtPsd3DY6RfmxpOU9oB4=")
-            .add("lain.bgm.tv", "sha256/s/tdAOmUzd8syaTuqfgGvFcn6DzA5Cmb+Vby1ST+U3Y=")
-            .build()
         return OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
             .pingInterval(0, TimeUnit.SECONDS) // the WS layer sends its own JSON heartbeat
-            .certificatePinner(pinner)
             .build()
     }
 
