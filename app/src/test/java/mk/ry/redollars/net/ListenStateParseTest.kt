@@ -42,20 +42,20 @@ class ListenStateParseTest {
         assertTrue(parsed!!.status)
         val state = parsed.state!!
         assertEquals(196L, state.current!!.id)
-        assertEquals("netease", state.current!!.source)
-        assertEquals("MOON-VINE", state.current!!.title)
-        assertEquals("playing", state.current!!.status)
+        assertEquals("netease", state.current.source)
+        assertEquals("MOON-VINE", state.current.title)
+        assertEquals("playing", state.current.status)
         assertEquals(
             "https://rd.ry.mk/listen-cache/netease-1941325363-72a92af55d84.mp3",
-            state.current!!.playableUrl(),
+            state.current.playableUrl(),
         )
         assertEquals(1796220692766L, state.startedAtMs)
         assertEquals(1796220805374L, state.serverNow)
         assertEquals(2, state.queue.size)
         assertEquals("queued", state.queue[0].status)
         assertEquals(22, parsed.listeners!!.count)
-        assertEquals(2, parsed.listeners!!.users.size)
-        assertEquals("白葱", parsed.listeners!!.users[1].nickname)
+        assertEquals(2, parsed.listeners.users.size)
+        assertEquals("白葱", parsed.listeners.users[1].nickname)
     }
 
     @Test
@@ -115,7 +115,7 @@ class ListenStateParseTest {
         assertEquals("B 站", parsed.sourceLabel())
         assertNull(parsed.playableUrl())
         assertEquals("隔壁的王某某", parsed.prioritizedBy!!.nickname)
-        assertEquals(233345L, parsed.prioritizedBy!!.id)
+        assertEquals(233345L, parsed.prioritizedBy.id)
         assertEquals("由 隔壁的王某某 置顶", parsed.prioritizedByLabel())
         assertEquals("由 隔壁的王某某 点播", parsed.addedByLabel())
         assertEquals(

@@ -27,6 +27,9 @@ import androidx.compose.foundation.text.InlineTextContent
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import mk.ry.redollars.HiddenImage
+import mk.ry.redollars.spoilerDisplay
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -73,9 +76,10 @@ val LocalBubuScale = compositionLocalOf { BubuScale.SMALL }
 // Block-level parsing
 // ---------------------------------------------------------------------------
 
-private sealed interface Block
+internal sealed interface Block
+internal data class BlurredBlock(val image: HiddenImage) : Block
 private data class TextBlock(val text: String) : Block
-private data class ImageBlock(val urls: List<String>) : Block
+internal data class ImageBlock(val urls: List<String>) : Block
 private data class QuoteBlock(val inner: String) : Block
 private data class CodeBlock(val content: String) : Block
 private data class LinkBlock(val label: String, val url: String) : Block
@@ -88,11 +92,12 @@ private val BLOCK_REGEX = Regex(
         "|\\[code\\]([\\s\\S]*?)\\[/code\\]" +                 // 4
         "|\\[video\\]([\\s\\S]+?)\\[/video\\]" +               // 5
         "|\\[audio\\]([\\s\\S]+?)\\[/audio\\]" +               // 6
-        "|\\[file=([^\\]]*)\\]([\\s\\S]+?)\\[/file\\]",        // 7 name, 8 url
+        "|\\[file=([^\\]]*)\\]([\\s\\S]+?)\\[/file\\]" +      // 7 name, 8 url
+        "|\uE000([0-9]+)\uE001",
     RegexOption.IGNORE_CASE,
 )
 
-private fun parseBlocks(message: String): List<Block> {
+internal fun parseBlocks(message: String, images: List<HiddenImage> = emptyList()): List<Block> {
     val out = ArrayList<Block>()
     var cursor = 0
 
@@ -113,6 +118,10 @@ private fun parseBlocks(message: String): List<Block> {
 
         val g = m.groups
         when {
+            g[9] != null -> {
+                val image = g[9]!!.value.toIntOrNull()?.let(images::getOrNull)
+                if (image != null) out.add(BlurredBlock(image)) else out.add(TextBlock(m.value))
+            }
             g[1] != null -> addImage(g[1]!!.value, betweenBlank)
             // Reply quotes are empty inline (content lives in reply_details, rendered
             // as a ReplyHeader), so only keep quotes that actually carry text.
@@ -142,7 +151,7 @@ private fun simplifyQuoteInner(s: String): String = s
 // Inline parsing (styles, links, mentions, smilies)
 // ---------------------------------------------------------------------------
 
-private enum class St { BOLD, ITALIC, UNDERLINE, STRIKE, MASK, LINK }
+private enum class St { BOLD, ITALIC, UNDERLINE, STRIKE, LINK }
 
 /** Only web URLs become tappable: any other scheme (intent:, tel:, app deep links)
  *  could jump out of the app behind a disguised label, so it stays plain text. */
@@ -163,9 +172,9 @@ private val INLINE_REGEX = Regex(
     RegexOption.IGNORE_CASE,
 )
 
-private class InlineResult(val annotated: AnnotatedString, val inline: Map<String, InlineTextContent>)
+internal class InlineResult(val annotated: AnnotatedString, val inline: Map<String, InlineTextContent>)
 
-private fun spanFor(styles: Set<St>, linkColor: Color, maskBg: Color): SpanStyle? {
+private fun spanFor(styles: Set<St>, linkColor: Color): SpanStyle? {
     if (styles.isEmpty()) return null
     val deco = buildList {
         if (St.UNDERLINE in styles) add(TextDecoration.Underline)
@@ -176,7 +185,6 @@ private fun spanFor(styles: Set<St>, linkColor: Color, maskBg: Color): SpanStyle
         fontStyle = if (St.ITALIC in styles) FontStyle.Italic else null,
         textDecoration = if (deco.isEmpty()) null else TextDecoration.combine(deco),
         color = if (St.LINK in styles) linkColor else Color.Unspecified,
-        background = if (St.MASK in styles) maskBg else Color.Unspecified,
     )
 }
 
@@ -215,10 +223,10 @@ private fun bmoInline(code: String): InlineTextContent =
         BmoImage(code, Modifier.fillMaxSize())
     }
 
-private fun buildInline(
+internal fun buildInline(
     text: String,
     linkColor: Color,
-    maskBg: Color,
+    reveal: (Int) -> Unit,
     bubuScale: BubuScale,
 ): InlineResult {
     val inline = LinkedHashMap<String, InlineTextContent>()
@@ -226,7 +234,7 @@ private fun buildInline(
 
     fun appendStyled(b: AnnotatedString.Builder, chunk: String, styles: Set<St>) {
         if (chunk.isEmpty()) return
-        val span = spanFor(styles, linkColor, maskBg)
+        val span = spanFor(styles, linkColor)
         if (span == null) b.append(chunk) else b.withStyle(span) { append(chunk) }
     }
 
@@ -246,10 +254,18 @@ private fun buildInline(
                 g[2] != null -> walk(b, g[2]!!.value, styles + St.ITALIC, depth + 1)
                 g[3] != null -> walk(b, g[3]!!.value, styles + St.UNDERLINE, depth + 1)
                 g[4] != null -> walk(b, g[4]!!.value, styles + St.STRIKE, depth + 1)
-                g[5] != null -> walk(b, g[5]!!.value, styles + St.MASK, depth + 1)
+                g[5] != null -> {
+                    val token = g[5]!!.value
+                    val id = token.substringBefore(':').toIntOrNull()
+                    b.withLink(LinkAnnotation.Clickable("mask:$id") { if (id != null) reveal(id) }) {
+                        withStyle(SpanStyle(color = Color.Black, background = Color.Black)) {
+                            append(token.substringAfter(':', "口口口口"))
+                        }
+                    }
+                }
                 g[7] != null -> {
                     val href = g[6]!!.value.trim()
-                    if (isHttpUrl(href)) {
+                    if (isHttpUrl(href) && !g[7]!!.value.contains("[mask]")) {
                         b.withLink(LinkAnnotation.Url(href)) {
                             walk(this, g[7]!!.value, styles + St.LINK, depth + 1)
                         }
@@ -302,9 +318,23 @@ private fun buildInline(
 // Composables
 // ---------------------------------------------------------------------------
 
+internal val LocalSpoilerReset = compositionLocalOf { 0 }
+private val LocalReveal = compositionLocalOf<(Int) -> Unit> { {} }
+
 @Composable
 fun BBCodeMessage(message: String, modifier: Modifier = Modifier) {
-    val blocks = remember(message) { parseBlocks(message) }
+    val reset = LocalSpoilerReset.current
+    var opened by remember(message, reset) { mutableStateOf(emptySet<Int>()) }
+    val visible = remember(message, opened) { spoilerDisplay(message, opened) }
+    val reveal = remember(message, reset) { { id: Int -> opened = opened + id } }
+    CompositionLocalProvider(LocalReveal provides reveal) {
+        VisibleMessage(visible.text, visible.images, modifier)
+    }
+}
+
+@Composable
+private fun VisibleMessage(message: String, images: List<HiddenImage>, modifier: Modifier) {
+    val blocks = remember(message, images) { parseBlocks(message, images) }
     // Only pure-text messages collapse (shouldCollapseMessage: no media/quote/code).
     val loneText = blocks.singleOrNull() as? TextBlock
     if (loneText != null) {
@@ -315,6 +345,12 @@ fun BBCodeMessage(message: String, modifier: Modifier = Modifier) {
         blocks.forEach { block ->
             when (block) {
                 is TextBlock -> InlineText(block.text)
+                is BlurredBlock -> {
+                    val reveal = LocalReveal.current
+                    val show = { reveal(block.image.owner) }
+                    if (LocalAutoLoadMedia.current) BlurredPreview(block.image.url, show)
+                    else UnloadedMediaPlaceholder(onTap = show, onLongPress = LocalBubbleLongPress.current)
+                }
                 is ImageBlock -> ImageStack(block.urls.filter { isHttpUrl(it) })
                 is QuoteBlock -> QuoteView(block.inner)
                 is CodeBlock -> CodeView(block.content)
@@ -334,8 +370,9 @@ private fun InlineText(
 ) {
     val cs = MaterialTheme.colorScheme
     val bubuScale = LocalBubuScale.current
-    val result = remember(text, cs.primary, cs.surfaceVariant, bubuScale) {
-        buildInline(text, linkColor = cs.primary, maskBg = cs.surfaceVariant, bubuScale = bubuScale)
+    val reveal = LocalReveal.current
+    val result = remember(text, cs.primary, reveal, bubuScale) {
+        buildInline(text, linkColor = cs.primary, reveal = reveal, bubuScale = bubuScale)
     }
     Text(
         text = result.annotated,
@@ -492,7 +529,7 @@ private fun LinkLine(label: String, url: String) {
 }
 
 /** One-line preview of quoted content: media -> placeholders, other bbcode stripped. */
-private fun previewText(content: String): String = content
+private fun previewText(content: String): String = mk.ry.redollars.renderSpoilers(content)
     .replace(Regex("\\[img\\][\\s\\S]*?\\[/img\\]", RegexOption.IGNORE_CASE), "[图片]")
     .replace(Regex("\\[video\\][\\s\\S]*?\\[/video\\]", RegexOption.IGNORE_CASE), "[视频]")
     .replace(Regex("\\[audio\\][\\s\\S]*?\\[/audio\\]", RegexOption.IGNORE_CASE), "[音频]")
@@ -515,7 +552,7 @@ fun ReplyHeader(reply: ReplyDetails, modifier: Modifier = Modifier) {
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Row(Modifier.width(3.dp).fillMaxHeight().background(cs.primary)) {}
-        val thumb = reply.firstImage
+        val thumb = reply.firstImage.takeUnless { reply.firstImageMasked || reply.content.contains("[mask]", true) }
         if (!thumb.isNullOrBlank()) {
             AsyncImage(
                 model = thumb,

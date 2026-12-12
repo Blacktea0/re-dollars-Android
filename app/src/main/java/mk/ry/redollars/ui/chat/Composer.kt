@@ -131,7 +131,7 @@ private val EmojiPanelIcon: ImageVector by lazy(LazyThreadSafetyMode.NONE) {
 }
 
 /** ~50-char BBCode-stripped preview, mirroring the web reply strip. */
-private fun replyPreview(content: String): String = content
+private fun replyPreview(content: String): String = mk.ry.redollars.renderSpoilers(content)
     .replace(Regex("\\[img\\][\\s\\S]*?\\[/img\\]", RegexOption.IGNORE_CASE), "[图片]")
     .replace(Regex("\\[quote(?:=\\d+)?\\][\\s\\S]*?\\[/quote\\]", RegexOption.IGNORE_CASE), "")
     .replace(Regex("\\[/?[a-zA-Z][^\\]]*\\]"), "")

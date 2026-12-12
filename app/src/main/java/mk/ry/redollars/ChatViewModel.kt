@@ -20,6 +20,11 @@ import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.cancelChildren
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.SharingStarted
@@ -81,8 +86,13 @@ class ChatViewModel @Inject constructor(
     val hadPriorSession: Boolean = sessionHintPrefs.getBoolean("had_session", false)
 
     // ---- Observable state from the repository ----
+    private val history = kotlinx.coroutines.flow.MutableStateFlow<List<MessageDto>?>(null)
+    private var jumpJob: Job? = null
+    val browsingHistory get() = history.value != null
     val messages: StateFlow<List<MessageDto>> =
-        repo.messages.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+        kotlinx.coroutines.flow.combine(repo.messages, history, repo.blockedUsers) { live, window, blocked ->
+            if (window == null) live else repo.visibleMessages(window, blocked)
+        }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
     val connected: StateFlow<Boolean> = repo.connected
     val onlineCount: StateFlow<Int> = repo.onlineCount
     val typingUsers: StateFlow<List<WsUser>> = repo.typingUsers
@@ -170,6 +180,7 @@ class ChatViewModel @Inject constructor(
     /** Set the composer value and persist the text so an OS process kill doesn't eat
      *  an in-progress message. */
     private fun updateComposer(value: TextFieldValue) {
+        composerRevision++
         composerValue = value
         savedState[composerDraftKey] = value.text
         draftPrefs.edit().putString(composerDraftKey, value.text).apply()
@@ -220,16 +231,24 @@ class ChatViewModel @Inject constructor(
     private var pendingSendSeq = 0L
     private data class PendingSend(val id: Long, val text: String)
     private val pendingSends: ArrayDeque<PendingSend> = ArrayDeque()
-    private var pendingText: String
-        get() = pendingSends.lastOrNull()?.text ?: ""
-        set(value) {
-            if (value.isEmpty()) pendingSends.clear()
-            else if (pendingSends.isEmpty()) pendingSends.addLast(PendingSend(++pendingSendSeq, value))
-            else {
-                val last = pendingSends.removeLast()
-                pendingSends.addLast(last.copy(text = value))
-            }
-        }
+    private val failedSends = SendRecovery()
+    val failedSendCount get() = failedSends.size
+    private var draftOwner: Long? = null
+    private var composerRevision = 0L
+
+    private fun composerFree() = composerValue.text.isEmpty() && editing == null &&
+        replyTo == null && voiceDraft == null && !recordingVoice && !uploading
+
+    fun restoreFailedSend() {
+        if (failedSends.size == 0) return
+        val body = failedSends.restore(composerFree())
+        if (body != null) setComposer(body)
+        else sendStatus = "请先完成当前草稿，再恢复未发送的消息"
+    }
+
+    private fun recoverSend(body: String) {
+        failedSends.failed(body, composerFree())?.let(::setComposer)
+    }
 
     init {
         authResumedFromLastRun = sessionHintPrefs.getBoolean("auth_pending", false)
@@ -292,6 +311,16 @@ class ChatViewModel @Inject constructor(
             // account's backend token. Keep the persisted token on cold start,
             // where there is no previous session to switch away from.
             if (session != null) repo.clearAuthTokens()
+            if (draftOwner != null && draftOwner != info.uid) {
+                returnToLive()
+                cancelUploads()
+                pendingSends.clear()
+                failedSends.clear()
+                replyTo = null
+                editing = null
+                setComposer("")
+            }
+            draftOwner = info.uid
         } else if (authNonce != null) {
             // The previous request is stale (for example, its timeout or dismiss
             // path cleared the URL but left the marker). Allow a fresh request.
@@ -590,6 +619,9 @@ class ChatViewModel @Inject constructor(
         authUpgradeJob?.cancel(); authUpgradeJob = null
         periodicAuthJob?.cancel(); periodicAuthJob = null
         authGeneration++
+        cancelUploads()
+        draftOwner = null
+        returnToLive()
         repo.clearAccountState()
         repo.clearAuthTokens()
         sessionHintPrefs.edit().putBoolean("had_session", false).apply()
@@ -603,6 +635,7 @@ class ChatViewModel @Inject constructor(
         oauthRequestUrl = null
         showAccount = false
         showLogin = false
+        failedSends.clear()
         pendingSends.clear()
         replyTo = null
         editing = null
@@ -773,18 +806,30 @@ class ChatViewModel @Inject constructor(
 
     // ---- Image upload + sticker favorites ----
 
+    // Session children are also cancelled by ViewModel.onCleared.
+    private val uploads = SupervisorJob(viewModelScope.coroutineContext[Job])
+
+    private val uploadScope = CoroutineScope(viewModelScope.coroutineContext + uploads)
+
+    private fun cancelUploads() {
+        uploads.cancelChildren()
+        uploading = false
+        cancelVoiceRecording()
+    }
+
     var uploading by mutableStateOf(false)
         private set
 
     /** Upload picked images and insert an [img] tag per success. */
     fun attachImages(uris: List<Uri>) {
         if (uris.isEmpty() || uploading) return
-        viewModelScope.launch {
+        uploadScope.launch {
             uploading = true
             try {
                 uris.forEachIndexed { i, uri ->
                     sendStatus = "Uploading image ${i + 1}/${uris.size}…"
                     val res = readAndUpload(uri)
+                    coroutineContext.ensureActive()
                     if (res.url != null) {
                         insertAtCursor("[img]${res.url}[/img]")
                     } else {
@@ -794,7 +839,7 @@ class ChatViewModel @Inject constructor(
                 }
                 sendStatus = if (uris.size > 1) "${uris.size} images attached" else "Image attached"
             } finally {
-                uploading = false
+                if (isActive) uploading = false
             }
         }
     }
@@ -802,19 +847,21 @@ class ChatViewModel @Inject constructor(
     /** Upload a picked image straight into the sticker favorites (panel upload tile). */
     fun uploadFavorite(uri: Uri) {
         if (uploading) return
-        viewModelScope.launch {
+        uploadScope.launch {
             uploading = true
             try {
                 sendStatus = "Uploading sticker…"
                 val res = readAndUpload(uri)
+                coroutineContext.ensureActive()
                 if (res.url != null) {
                     repo.addFavorite(res.url)
+                    coroutineContext.ensureActive()
                     sendStatus = "Sticker saved"
                 } else {
                     sendStatus = "Upload failed: ${res.error}"
                 }
             } finally {
-                uploading = false
+                if (isActive) uploading = false
             }
         }
     }
@@ -824,7 +871,7 @@ class ChatViewModel @Inject constructor(
      *  inserted tag follows the mime: [img] / [video] / [audio] / [file=name]. */
     fun attachFile(uri: Uri) {
         if (uploading) return
-        viewModelScope.launch {
+        uploadScope.launch {
             uploading = true
             try {
                 sendStatus = "Uploading file…"
@@ -838,7 +885,7 @@ class ChatViewModel @Inject constructor(
                 } else {
                     val size = withContext(Dispatchers.IO) { contentLength(uri) }
                     res = if (size != -1L && size > MAX_FILE_BYTES) UploadResult(error = "Too large (max 200MB)")
-                    else repo.uploadFile(uriRequestBody(uri, mime, size), name)
+                    else repo.uploadFile(uriRequestBody(uri, mime, size, MAX_FILE_BYTES), name)
                     tag = res.url?.let {
                         when {
                             mime.startsWith("video/") -> "[video]$it[/video]"
@@ -847,6 +894,7 @@ class ChatViewModel @Inject constructor(
                         }
                     }.orEmpty()
                 }
+                coroutineContext.ensureActive()
                 if (res.url != null) {
                     insertAtCursor(tag)
                     sendStatus = "File attached"
@@ -854,7 +902,7 @@ class ChatViewModel @Inject constructor(
                     sendStatus = "Upload failed: ${res.error}"
                 }
             } finally {
-                uploading = false
+                if (isActive) uploading = false
             }
         }
     }
@@ -922,7 +970,7 @@ class ChatViewModel @Inject constructor(
         }
         val draft = VoiceDraft(file, recordSeconds.coerceAtLeast(1))
         voiceDraft = draft
-        viewModelScope.launch {
+        uploadScope.launch {
             sendStatus = "Uploading voice…"
             val res = repo.uploadFile(file.asRequestBody("audio/mp4".toMediaType()), file.name)
             if (voiceDraft?.file == file) { // still the current draft
@@ -951,10 +999,6 @@ class ChatViewModel @Inject constructor(
         val mime = resolver.getType(uri) ?: "image/jpeg"
         val size = contentLength(uri)
         if (size != -1L && size > MAX_IMAGE_BYTES) return@withContext UploadResult(error = "Too large (max 50MB)")
-        if (size == -1L) {
-            val probe = runCatching { appContext.contentResolver.openInputStream(uri)?.use { it.readBytes().size.toLong() } }.getOrNull() ?: -1L
-            if (probe != -1L && probe > MAX_IMAGE_BYTES) return@withContext UploadResult(error = "Too large (max 50MB)")
-        }
         val ext = when (mime) {
             "image/png" -> "png"
             "image/gif" -> "gif"
@@ -964,7 +1008,7 @@ class ChatViewModel @Inject constructor(
             "image/heif" -> "heif"
             else -> "jpg"
         }
-        repo.uploadImage(uriRequestBody(uri, mime, size), "image-${System.currentTimeMillis()}.$ext")
+        repo.uploadImage(uriRequestBody(uri, mime, size, MAX_IMAGE_BYTES), "image-${System.currentTimeMillis()}.$ext")
     }
 
     /** Declared size of a content Uri, or -1 when the provider doesn't say. */
@@ -976,24 +1020,14 @@ class ChatViewModel @Inject constructor(
 
     /** Streams the Uri into the request on write, so a 200MB pick never sits on the
      *  heap. Opened per attempt, which also keeps OkHttp retries safe. */
-    private fun uriRequestBody(uri: Uri, mime: String, size: Long): RequestBody =
+    private fun uriRequestBody(uri: Uri, mime: String, size: Long, limit: Int): RequestBody =
         object : RequestBody() {
             override fun contentType() = mime.toMediaType()
             override fun contentLength() = size
             override fun writeTo(sink: BufferedSink) {
                 val input = appContext.contentResolver.openInputStream(uri)
                     ?: throw IOException("Could not read file")
-                var written = 0L
-                val hardCap = MAX_FILE_BYTES.coerceAtLeast(MAX_IMAGE_BYTES).toLong()
-                input.source().use { src ->
-                    val buf = okio.Buffer()
-                    var read: Long
-                    while (src.read(buf, 8192).also { read = it } != -1L) {
-                        written += read
-                        if (written > hardCap) throw IOException("File too large")
-                        sink.write(buf, read)
-                    }
-                }
+                input.source().use { copyUpload(it, sink, limit.toLong()) }
             }
         }
 
@@ -1103,16 +1137,45 @@ class ChatViewModel @Inject constructor(
     suspend fun fetchGallery(offset: Int) = repo.fetchGallery(offset)
 
     fun syncNewer() { viewModelScope.launch { repo.syncNewer() } }
-    fun jumpToMessage(id: Long) { viewModelScope.launch { if (!repo.jumpToMessage(id)) sendStatus = "无法定位该消息" } }
+    fun jumpToMessage(id: Long) {
+        jumpJob?.cancel()
+        jumpJob = viewModelScope.launch {
+            val window = repo.historyAround(id)
+            coroutineContext.ensureActive()
+            if (pendingJumpId != id) return@launch
+            if (window == null) {
+                pendingJumpId = null
+                sendStatus = "无法定位该消息"
+                return@launch
+            }
+            historyExhausted = false
+            history.value = window
+        }
+    }
+
+    fun returnToLive() {
+        jumpJob?.cancel()
+        pendingJumpId = null
+        history.value = null
+        historyExhausted = false
+    }
 
     /** Page one more window of history above the oldest displayed message. */
     fun loadOlder() {
-        if (loadingOlder || historyExhausted) return
+        if (loadingOlder || historyExhausted || jumpJob?.isActive == true) return
         val oldest = messages.value.firstOrNull()?.id ?: return
         viewModelScope.launch {
             loadingOlder = true
             try {
-                if (repo.loadOlder(oldest) < 0) historyExhausted = true
+                val window = history.value
+                if (window == null) {
+                    if (repo.loadOlder(oldest) < 0 && history.value == null) historyExhausted = true
+                } else {
+                    val page = repo.olderHistory(window.first().id) ?: return@launch
+                    if (history.value !== window) return@launch
+                    if (page.isEmpty()) historyExhausted = true
+                    else history.value = (page + window).distinctBy { it.id }.sortedBy { it.id }
+                }
             } finally {
                 loadingOlder = false
             }
@@ -1156,11 +1219,14 @@ class ChatViewModel @Inject constructor(
 
     fun submitEdit(text: String) {
         val edit = editing ?: return
+        val revision = composerRevision
         viewModelScope.launch {
             if (!ensureBackendAuth()) return@launch
+            if (editing !== edit || revision != composerRevision) return@launch
             sendStatus = "Saving edit…"
             val body = (edit.hiddenQuote ?: "") + transformMentions(text)
             val ok = repo.editMessage(edit.id, body)
+            if (editing !== edit || revision != composerRevision) return@launch
             if (ok) setDebugStatus("Edited (id=${edit.id})") else sendStatus = "Edit failed"
             if (ok) {
                 editing = null
@@ -1181,6 +1247,7 @@ class ChatViewModel @Inject constructor(
      * outgoing body: replies are `[quote=<id>][/quote]<text>` (sendMessage.ts parity).
      */
     fun beginSend(text: String): String {
+        if (browsingHistory || pendingJumpId != null) returnToLive()
         stopTyping()
         val content = transformMentions(text)
         val voice = voiceDraft?.url?.let { "[audio]$it[/audio]" }
@@ -1220,16 +1287,17 @@ class ChatViewModel @Inject constructor(
                 pendingId != null -> pendingSends.find { it.id == pendingId }
                 else -> pendingSends.firstOrNull()
             }
-            if (pendingId != null && pending == null) {
+            if (pending == null) {
                 // The send was already resolved (duplicate deliver): falling back to
                 // the queue head would remove a still-pending send by mistake.
                 log("WebView POST for unknown pendingId=$pendingId — ignoring")
                 return@launch
             }
-            val pendingBody = pending?.text ?: pendingText
+            val pendingBody = pending.text
             if (status == 401 || status == 403 || url.contains("/login", ignoreCase = true)) {
-                if (pendingBody.isNotBlank()) setComposer(pendingBody)
-                if (pending != null) pendingSends.remove(pending) else pendingSends.clear()
+                recoverSend(pendingBody)
+                pendingSends.remove(pending)
+                cancelUploads()
                 session = null
                 authReady = false
                 sendStatus = "登录已过期，请重新登录后再发"
@@ -1244,14 +1312,14 @@ class ChatViewModel @Inject constructor(
                 ok = false
             }
             if (!ok) {
-                if (pendingBody.isNotBlank()) setComposer(pendingBody)
-                if (pending != null) pendingSends.remove(pending)
+                recoverSend(pendingBody)
+                pendingSends.remove(pending)
                 sendStatus = if (looksLikeHtml) "Post failed (server returned HTML)" else "Post failed (status=$status)"
                 return@launch
             }
             setDebugStatus("Posted; confirming…")
             val confirmed = confirmLoop(session?.uid ?: 0, pendingBody)
-            if (pending != null) pendingSends.remove(pending)
+            if (!pendingSends.remove(pending)) return@launch
             setDebugStatus(
                 if (confirmed != null) "Confirmed (id=${confirmed.id})" else "Posted; awaiting WS echo",
             )

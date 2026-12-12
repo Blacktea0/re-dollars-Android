@@ -51,7 +51,7 @@ import mk.ry.redollars.ui.render.avatarUrl
 private const val PAGE = 20
 
 /** BBCode-stripped multi-line preview for result rows. */
-private fun resultPreview(content: String): String = content
+private fun resultPreview(content: String): String = mk.ry.redollars.renderSpoilers(content)
     .replace(Regex("\\[img\\][\\s\\S]*?\\[/img\\]", RegexOption.IGNORE_CASE), "[图片]")
     .replace(Regex("\\[quote(?:=\\d+)?\\][\\s\\S]*?\\[/quote\\]", RegexOption.IGNORE_CASE), "")
     .replace(Regex("\\[/?[a-zA-Z][^\\]]*\\]"), "")

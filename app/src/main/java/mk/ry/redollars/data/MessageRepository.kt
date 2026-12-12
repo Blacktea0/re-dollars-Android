@@ -235,8 +235,11 @@ class MessageRepository @Inject constructor(
         displayLimit.flatMapLatest { limit -> dao.observeRecent(limit) },
         _blockedUsers,
     ) { rows, blocked ->
-        rows.mapNotNull { row ->
-            val dto = row.toDto()
+        visibleMessages(rows.map { it.toDto() }, blocked)
+    }.flowOn(kotlinx.coroutines.Dispatchers.Default)
+
+    internal fun visibleMessages(items: List<MessageDto>, blocked: Set<Long>) =
+        items.mapNotNull { dto ->
             val quoted = dto.replyDetails
             when {
                 dto.uid in blocked -> null // hidden entirely
@@ -245,9 +248,6 @@ class MessageRepository @Inject constructor(
                 else -> dto
             }
         }
-        // The per-row JSON decode in toDto() runs in the collector's context (the
-        // ViewModel's Main); keep the whole mapping off the UI thread.
-    }.flowOn(kotlinx.coroutines.Dispatchers.Default)
 
     private val _connected = MutableStateFlow(false)
     val connected: StateFlow<Boolean> = _connected.asStateFlow()
@@ -295,14 +295,14 @@ class MessageRepository @Inject constructor(
                 .build()
             http.newCall(req).execute().use { res ->
                 val body = res.body
-                if (!res.isSuccessful || body == null) null
+                if (!res.isSuccessful) null
                 else {
                     val len = res.header("Content-Length")?.toLongOrNull()
                     if (len != null && len > 10 * 1024 * 1024) null
                     else {
-                        val bytes = body.bytes()
-                        if (bytes.size > 10 * 1024 * 1024) null
-                        else FetchedImage(bytes, res.header("Content-Type")?.substringBefore(';')?.trim())
+                        val source = body.source()
+                        if (source.request(10L * 1024 * 1024 + 1)) null
+                        else FetchedImage(source.readByteArray(), res.header("Content-Type")?.substringBefore(';')?.trim())
                     }
                 }
             }
@@ -712,22 +712,18 @@ class MessageRepository @Inject constructor(
         }
     }
 
-    /**
-     * Make one more page of history (older than [beforeId], the oldest displayed id)
-     * visible. Cache-first: only hits REST when the cache runs out. Returns the number
-     * of additional rows now available, or -1 when history is exhausted.
-     */
-    suspend fun jumpToMessage(targetId: Long): Boolean {
-        return try {
-            val before = rest.fetchHistory(targetId + PAGE_SIZE, PAGE_SIZE).orEmpty()
-            val after = runCatching { rest.fetchNewer(targetId - 1, PAGE_SIZE) }.getOrDefault(emptyList())
-            val window = (before + after).sortedBy { it.id }
-            if (window.isEmpty()) return false
-            dao.replaceAll(window.map { it.toEntity() })
-            displayLimit.value = INITIAL_WINDOW.coerceAtLeast(window.size + 20)
-            true
-        } catch (_: Exception) { false }
+    // Distant jumps must never move Room's live high-water mark.
+    suspend fun historyAround(id: Long): List<MessageDto>? {
+        val before = rest.fetchHistory(id, PAGE_SIZE).orEmpty()
+        val after = try {
+            rest.fetchNewer(id - 1, PAGE_SIZE)
+        } catch (_: java.io.IOException) {
+            return null
+        }
+        return historyWindow(id, before, after, _blockedUsers.value)
     }
+
+    suspend fun olderHistory(id: Long) = rest.fetchHistory(id, PAGE_SIZE)
 
     suspend fun loadOlder(beforeId: Long): Int {
         val cached = dao.countOlderThan(beforeId)

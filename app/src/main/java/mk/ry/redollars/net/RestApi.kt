@@ -83,7 +83,7 @@ class RestApi(private val client: OkHttpClient) {
             .get()
             .build()
         client.newCall(req).execute().use { res ->
-            val body = res.body?.string().orEmpty()
+            val body = res.body.string()
             if (!res.isSuccessful || body.isBlank()) return@withContext emptyList()
             runCatching { AppJson.decodeFromString<List<MessageDto>>(body) }.getOrDefault(emptyList())
         }
@@ -102,7 +102,7 @@ class RestApi(private val client: OkHttpClient) {
             .build()
         try {
             client.newCall(req).execute().use { res ->
-                val body = res.body?.string().orEmpty()
+                val body = res.body.string()
                 if (!res.isSuccessful || body.isBlank()) return@withContext null
                 runCatching { AppJson.decodeFromString<List<MessageDto>>(body) }.getOrNull()
             }
@@ -123,7 +123,7 @@ class RestApi(private val client: OkHttpClient) {
             .get()
             .build()
         client.newCall(req).execute().use { res ->
-            val body = res.body?.string().orEmpty()
+            val body = res.body.string()
             if (!res.isSuccessful || body.isBlank()) return@withContext emptyList()
             runCatching { AppJson.decodeFromString<List<MessageDto>>(body) }.getOrDefault(emptyList())
         }
@@ -140,7 +140,7 @@ class RestApi(private val client: OkHttpClient) {
             .build()
         try {
             client.newCall(req).execute().use { res ->
-                val body = res.body?.string().orEmpty()
+                val body = res.body.string()
                 when {
                     res.code == 401 || res.code == 403 -> AuthMeResult.Invalid
                     !res.isSuccessful || body.isBlank() -> AuthMeResult.Error
@@ -175,7 +175,7 @@ class RestApi(private val client: OkHttpClient) {
             .build()
         try {
             client.newCall(req).execute().use { res ->
-                val body = res.body?.string().orEmpty()
+                val body = res.body.string()
                 when {
                     res.code == 400 || res.code == 401 || res.code == 403 -> TokenLoginResult.Invalid
                     !res.isSuccessful || body.isBlank() -> TokenLoginResult.Error
@@ -229,7 +229,7 @@ class RestApi(private val client: OkHttpClient) {
             .get()
             .build()
         client.newCall(req).execute().use { res ->
-            val body = res.body?.string().orEmpty()
+            val body = res.body.string()
             if (!res.isSuccessful || body.isBlank()) return@withContext emptyList()
             runCatching { AppJson.decodeFromString<NotificationsResponse>(body) }.getOrNull()
                 ?.takeIf { it.status }?.notifications?.map { it.toItem() } ?: emptyList()
@@ -268,7 +268,7 @@ class RestApi(private val client: OkHttpClient) {
                 .build()
             try {
                 client.newCall(req).execute().use { res ->
-                    val body = res.body?.string().orEmpty()
+                    val body = res.body.string()
                     if (!res.isSuccessful || body.isBlank()) return@withContext null
                     runCatching { AppJson.decodeFromString<SearchResponse>(body) }.getOrNull()
                         ?.takeIf { it.status }?.results
@@ -287,7 +287,7 @@ class RestApi(private val client: OkHttpClient) {
                 .get()
                 .build()
             client.newCall(req).execute().use { res ->
-                val body = res.body?.string().orEmpty()
+                val body = res.body.string()
                 if (!res.isSuccessful || body.isBlank()) return@withContext null
                 runCatching { AppJson.decodeFromString<GalleryResponse>(body) }.getOrNull()
                     ?.takeIf { it.status }
@@ -303,7 +303,7 @@ class RestApi(private val client: OkHttpClient) {
             .get()
             .build()
         client.newCall(req).execute().use { res ->
-            val body = res.body?.string().orEmpty()
+            val body = res.body.string()
             if (!res.isSuccessful || body.isBlank()) return@withContext null
             runCatching { AppJson.decodeFromString<FavoritesResponse>(body) }.getOrNull()
                 ?.takeIf { it.status }?.data
@@ -340,7 +340,7 @@ class RestApi(private val client: OkHttpClient) {
             .get()
             .build()
         client.newCall(req).execute().use { res ->
-            val body = res.body?.string().orEmpty()
+            val body = res.body.string()
             if (!res.isSuccessful || body.isBlank()) return@withContext emptyList()
             runCatching { AppJson.decodeFromString<UserSearchResponse>(body) }.getOrNull()
                 ?.takeIf { it.status }?.data ?: emptyList()
@@ -355,7 +355,7 @@ class RestApi(private val client: OkHttpClient) {
             .get()
             .build()
         client.newCall(req).execute().use { res ->
-            val body = res.body?.string().orEmpty()
+            val body = res.body.string()
             if (!res.isSuccessful || body.isBlank()) return@withContext null
             runCatching { AppJson.decodeFromString<UserLookupResponse>(body) }.getOrNull()
                 ?.takeIf { it.status }?.data
@@ -370,7 +370,7 @@ class RestApi(private val client: OkHttpClient) {
             .get()
             .build()
         client.newCall(req).execute().use { res ->
-            val body = res.body?.string().orEmpty()
+            val body = res.body.string()
             if (!res.isSuccessful || body.isBlank()) return@withContext null
             runCatching { AppJson.decodeFromString<MessageStatus>(body) }.getOrNull()
         }
@@ -396,7 +396,7 @@ class RestApi(private val client: OkHttpClient) {
             .post(payload.toRequestBody(jsonMedia))
             .build()
         client.newCall(req).execute().use { res ->
-            val body = res.body?.string().orEmpty()
+            val body = res.body.string()
             if (!res.isSuccessful || body.isBlank()) return@withContext null
             runCatching { AppJson.decodeFromString<ReactionToggleResponse>(body) }.getOrNull()
         }
@@ -414,7 +414,7 @@ class RestApi(private val client: OkHttpClient) {
             .post(payload.toRequestBody(jsonMedia))
             .build()
         client.newCall(req).execute().use { res ->
-            val body = res.body?.string().orEmpty()
+            val body = res.body.string()
             if (!res.isSuccessful || body.isBlank()) return@withContext null
             runCatching { AppJson.decodeFromString<ConfirmResponse>(body) }.getOrNull()
         }
@@ -432,7 +432,7 @@ class RestApi(private val client: OkHttpClient) {
             .post(payload.toRequestBody(jsonMedia))
             .build()
         client.newCall(req).execute().use { res ->
-            val body = res.body?.string().orEmpty()
+            val body = res.body.string()
             if (!res.isSuccessful || body.isBlank()) return@withContext emptyMap()
             runCatching {
                 val data = AppJson.parseToJsonElement(body).jsonObject["data"]?.jsonObject
@@ -471,7 +471,7 @@ class RestApi(private val client: OkHttpClient) {
             .build()
         try {
             client.newCall(req).execute().use { res ->
-                val body = res.body?.string().orEmpty()
+                val body = res.body.string()
                 if (!res.isSuccessful || body.isBlank()) return@withContext null
                 parseListenStateResponse(body)
             }
@@ -490,7 +490,7 @@ class RestApi(private val client: OkHttpClient) {
                 .build()
             try {
                 client.newCall(req).execute().use { res ->
-                    val body = res.body?.string().orEmpty()
+                    val body = res.body.string()
                     if (!res.isSuccessful || body.isBlank()) return@withContext null
                     parseListenHistoryResponse(body)?.data
                 }
@@ -585,7 +585,7 @@ class RestApi(private val client: OkHttpClient) {
         }
         try {
             http.newCall(builder.build()).execute().use { res ->
-                val raw = res.body?.string().orEmpty()
+                val raw = res.body.string()
                 val parsed = raw.takeIf { it.isNotBlank() }?.let(::parseListenStateResponse)
                 when {
                     res.code == 401 || res.code == 403 ->

@@ -32,7 +32,7 @@ import mk.ry.redollars.net.NotificationItem
 import mk.ry.redollars.ui.render.avatarUrl
 
 /** One-line BBCode-stripped preview (same reductions as the web notifier). */
-private fun previewOf(content: String): String = content
+private fun previewOf(content: String): String = mk.ry.redollars.renderSpoilers(content)
     .replace(Regex("\\[img\\][\\s\\S]*?\\[/img\\]", RegexOption.IGNORE_CASE), "[图片]")
     .replace(Regex("\\[quote(?:=\\d+)?\\][\\s\\S]*?\\[/quote\\]", RegexOption.IGNORE_CASE), "")
     .replace(Regex("\\[/?[a-zA-Z][^\\]]*\\]"), "")

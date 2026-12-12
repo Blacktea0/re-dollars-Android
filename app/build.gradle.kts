@@ -24,8 +24,8 @@ android {
         applicationId = "mk.ry.redollars"
         minSdk = 26
         targetSdk = 36
-        versionCode = 26
-        versionName = "1.7.4"
+        versionCode = 27
+        versionName = "1.7.5"
     }
 
     signingConfigs {
@@ -133,4 +133,11 @@ dependencies {
     implementation("androidx.security:security-crypto:1.0.0")
 
     testImplementation("junit:junit:4.13.2")
+}
+
+// Changing the opt-in must invalidate Gradle's cached test result.
+tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
+    val live = providers.environmentVariable("LIVE_CERT_TESTS").orElse("false")
+    inputs.property("liveCertTests", live)
+    outputs.upToDateWhen { live.get() != "true" }
 }

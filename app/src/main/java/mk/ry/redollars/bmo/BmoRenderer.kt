@@ -41,7 +41,7 @@ val LocalBmoRenderer = staticCompositionLocalOf<BmoRenderer?> { null }
 @Singleton
 class BmoRenderer @Inject constructor(
     private val http: OkHttpClient,
-    @param:ApplicationContext context: Context,
+    @ApplicationContext context: Context,
     @param:ApplicationScope private val scope: CoroutineScope,
 ) {
     private val cacheDir = File(context.cacheDir, "bmo").apply { mkdirs() }
@@ -141,7 +141,7 @@ class BmoRenderer @Inject constructor(
             .get()
             .build()
         http.newCall(req).execute().use { res ->
-            if (!res.isSuccessful) null else res.body?.bytes()
+            if (!res.isSuccessful) null else res.body.bytes()
         }
     }.getOrNull()
 

@@ -1,5 +1,3 @@
-@file:OptIn(androidx.media3.common.util.UnstableApi::class)
-
 package mk.ry.redollars.listen
 
 import android.net.Uri
@@ -207,7 +205,7 @@ class BilibiliDirectResolver @Inject constructor(
             .build()
         http.newCall(request).execute().use { response ->
             if (!response.isSuccessful) return null
-            return response.body?.string()
+            return response.body.string()
         }
     }
 
@@ -290,6 +288,7 @@ class BoundedRangeReader(
 }
 
 /** Media3 adapter over [BoundedRangeReader] (Referer comes from the upstream factory). */
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 class BoundedRangeDataSource(
     private val upstream: HttpDataSource,
     chunkBytes: Long = BilibiliDirectPolicy.CHUNK_BYTES,
@@ -341,6 +340,7 @@ class BoundedRangeDataSource(
 }
 
 /** Plain OkHttp for everything, [BoundedRangeDataSource] + Referer for B站 CDN URLs. */
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 class ListenRoutingDataSource(
     private val normal: DataSource,
     private val bilibili: DataSource,

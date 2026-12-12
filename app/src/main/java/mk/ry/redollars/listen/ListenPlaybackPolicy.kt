@@ -284,9 +284,9 @@ object ListenPlaybackPolicy {
         nowLocalMs: Long,
     ): Pair<ListenPlaybackDto, Long> {
         val sameTrack = previous?.current?.id != null &&
-            previous.current?.id == incoming.current?.id
+            previous.current.id == incoming.current?.id
         val missingClock = incoming.serverNow <= 0L || incoming.startedAtMs <= 0L
-        if (!sameTrack || !missingClock || previous == null ||
+        if (!sameTrack || !missingClock ||
             previous.serverNow <= 0L || previous.startedAtMs <= 0L
         ) {
             return incoming to nowLocalMs

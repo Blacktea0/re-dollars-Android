@@ -43,6 +43,13 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
+import androidx.compose.ui.input.pointer.pointerInput
+import mk.ry.redollars.ui.render.LocalSpoilerReset
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
@@ -202,8 +209,19 @@ fun ChatScreen(
             AnimatedVisibility(visible = showDebug) {
                 DebugPanel(vm.logs, connected, onlineCount, vm.session)
             }
+            if (vm.failedSendCount > 0) {
+                androidx.compose.material3.TextButton(onClick = vm::restoreFailedSend) {
+                    Text("恢复未发送的消息（${vm.failedSendCount}）")
+                }
+            }
+            if (vm.browsingHistory) {
+                androidx.compose.material3.TextButton(onClick = vm::returnToLive) {
+                    Text("正在查看历史消息 · 返回最新")
+                }
+            }
             MessageList(
                 messages = messages,
+                browsingHistory = vm.browsingHistory,
                 ownUid = vm.session?.uid,
                 canModify = vm.authReady,
                 onlineUsers = onlineUsers,
@@ -212,7 +230,7 @@ fun ChatScreen(
                 onMention = { vm.mentionUser(it.uid, it.nickname) },
                 loadingOlder = vm.loadingOlder,
                 onLoadOlder = vm::loadOlder,
-                onSyncNewer = vm::syncNewer,
+                onSyncNewer = { if (vm.browsingHistory) vm.pendingJumpId?.let(vm::jumpToMessage) else vm.syncNewer() },
                 onJumpToMessage = vm::jumpToMessage,
                 onReact = vm::toggleReaction,
                 onReply = vm::startReply,
@@ -453,8 +471,9 @@ private fun MessageList(
     onMention: (MessageDto) -> Unit,
     loadingOlder: Boolean,
     onLoadOlder: () -> Unit,
-    onSyncNewer: () -> Unit = {},
-    onJumpToMessage: (Long) -> Unit = {},
+    browsingHistory: Boolean,
+    onSyncNewer: () -> Unit,
+    onJumpToMessage: (Long) -> Unit,
     onReact: (Long, String) -> Unit,
     onReply: (MessageDto) -> Unit,
     onEdit: (MessageDto) -> Unit,
@@ -494,6 +513,7 @@ private fun MessageList(
     }
 
     var newCount by remember { mutableStateOf(0) }
+    var wasBrowsing by remember { mutableStateOf(false) }
     var prevLastId by remember { mutableStateOf(0L) }
     var initialized by remember { mutableStateOf(false) }
 
@@ -503,14 +523,16 @@ private fun MessageList(
         val lastId = messages.lastOrNull()?.id ?: return@LaunchedEffect
         when {
             !initialized -> {
-                listState.scrollToItem(messages.size - 1) // land at the bottom on first load
+                if (jumpToId == null) listState.scrollToItem(messages.size - 1)
                 initialized = true
             }
             lastId > prevLastId -> {
-                if (stickToBottom) listState.animateScrollToItem(messages.size - 1)
+                if (jumpToId != null) Unit
+                else if (stickToBottom || wasBrowsing && !browsingHistory) listState.animateScrollToItem(messages.size - 1)
                 else newCount += messages.count { it.id > prevLastId }
             }
         }
+        wasBrowsing = browsingHistory
         prevLastId = lastId
     }
 
@@ -568,7 +590,15 @@ private fun MessageList(
         }
     }
 
-    Box(modifier.fillMaxSize()) {
+    var reset by remember { mutableIntStateOf(0) }
+    Box(modifier.fillMaxSize().pointerInput(Unit) {
+        // Observe unclaimed taps only. Child click targets consume down, scrolling
+        // consumes movement. Don't consume anything in this observer.
+        awaitEachGesture {
+            awaitFirstDown(requireUnconsumed = true)
+            if (waitForUpOrCancellation() != null) reset++
+        }
+    }) {
         LazyColumn(
             state = listState,
             modifier = Modifier.fillMaxSize(),
@@ -587,23 +617,25 @@ private fun MessageList(
                 if (prev == null || !sameDay(prev.timestamp, m.timestamp)) {
                     DayDivider(m.timestamp)
                 }
-                MessageRow(
-                    m = m,
-                    isOwn = ownUid != null && m.uid == ownUid,
-                    firstInGroup = !groupable(prev, m),
-                    lastInGroup = !groupable(m, next),
-                    ownUid = ownUid,
-                    canModify = canModify,
-                    online = m.uid in onlineUsers,
-                    prefs = displayPrefs,
-                    onShowProfile = onShowProfile,
-                    onMention = { onMention(m) },
-                    onReact = { emoji -> onReact(m.id, emoji) },
-                    onReply = { onReply(m) },
-                    onEdit = { onEdit(m) },
-                    onDelete = { onDelete(m.id) },
-                    onJumpTo = onJumpTo,
-                )
+                CompositionLocalProvider(LocalSpoilerReset provides reset) {
+                    MessageRow(
+                        m = m,
+                        isOwn = ownUid != null && m.uid == ownUid,
+                        firstInGroup = !groupable(prev, m),
+                        lastInGroup = !groupable(m, next),
+                        ownUid = ownUid,
+                        canModify = canModify,
+                        online = m.uid in onlineUsers,
+                        prefs = displayPrefs,
+                        onShowProfile = onShowProfile,
+                        onMention = { onMention(m) },
+                        onReact = { emoji -> onReact(m.id, emoji) },
+                        onReply = { onReply(m) },
+                        onEdit = { onEdit(m) },
+                        onDelete = { onDelete(m.id) },
+                        onJumpTo = onJumpTo,
+                    )
+                }
             }
         }
 

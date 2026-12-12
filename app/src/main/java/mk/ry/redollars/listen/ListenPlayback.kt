@@ -4,7 +4,6 @@ package mk.ry.redollars.listen
 
 import android.content.Context
 import android.content.Intent
-import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import androidx.annotation.OptIn
@@ -215,8 +214,7 @@ class ListenPlayback @Inject constructor(
         if (serviceWanted) return true
         val intent = Intent(context, ListenPlaybackService::class.java)
         return try {
-            if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(intent)
-            else context.startService(intent)
+            context.startForegroundService(intent)
             serviceWanted = true
             true
         } catch (e: Exception) {

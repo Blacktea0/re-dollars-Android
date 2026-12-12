@@ -1,5 +1,3 @@
-@file:OptIn(androidx.media3.common.util.UnstableApi::class)
-
 package mk.ry.redollars.listen
 
 import android.app.NotificationChannel
@@ -11,7 +9,6 @@ import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.media3.common.Player
-import androidx.media3.common.util.UnstableApi
 import android.os.Bundle
 import androidx.media3.session.CommandButton
 import androidx.media3.session.MediaSession
@@ -36,6 +33,7 @@ import javax.inject.Inject
  * first. Media3 then replaces notification id [NOTIFICATION_ID] when ready.
  */
 @AndroidEntryPoint
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 class ListenPlaybackService : MediaSessionService() {
 
     @Inject lateinit var playback: ListenPlayback
@@ -119,7 +117,6 @@ class ListenPlaybackService : MediaSessionService() {
     }
 
     private fun startForegroundPlaceholder() {
-        if (Build.VERSION.SDK_INT < 26) return
         val notification = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_media_play)
             .setContentTitle("一起听")
@@ -138,7 +135,6 @@ class ListenPlaybackService : MediaSessionService() {
     }
 
     private fun ensureChannel() {
-        if (Build.VERSION.SDK_INT < 26) return
         val manager = getSystemService(NotificationManager::class.java) ?: return
         if (manager.getNotificationChannel(CHANNEL_ID) != null) return
         manager.createNotificationChannel(

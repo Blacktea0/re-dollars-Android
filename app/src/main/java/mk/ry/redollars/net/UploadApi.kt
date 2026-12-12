@@ -1,6 +1,12 @@
 package mk.ry.redollars.net
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlin.coroutines.resume
+import java.io.IOException
+import okhttp3.Call
+import okhttp3.Callback
+import okhttp3.Response
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -69,19 +75,36 @@ class UploadApi(base: OkHttpClient) {
             .apply { if (token != null) header("Authorization", "Bearer $token") }
             .post(body)
             .build()
-        runCatching {
-            client.newCall(req).execute().use { res ->
-                val text = res.body?.string().orEmpty()
-                val json = runCatching { AppJson.parseToJsonElement(text) }.getOrNull()
-                val statusFalse = ((json as? JsonObject)?.get("status") as? JsonPrimitive)?.contentOrNull == "false"
-                val url = json?.let { findUploadUrl(it) }
-                when {
-                    !res.isSuccessful -> UploadResult(error = errorMessage(json) ?: "HTTP ${res.code}")
-                    statusFalse || url == null -> UploadResult(error = errorMessage(json) ?: "No URL in response")
-                    else -> UploadResult(url = absolute(url))
+        suspendCancellableCoroutine { continuation ->
+            val call = client.newCall(req)
+            continuation.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    continuation.resume(UploadResult(error = e.message ?: "Network error"))
                 }
-            }
-        }.getOrElse { UploadResult(error = it.message ?: "Network error") }
+
+                override fun onResponse(call: Call, response: Response) {
+                    val result = try {
+                        response.use { parseResponse(it) }
+                    } catch (e: Exception) {
+                        UploadResult(error = e.message ?: "Network error")
+                    }
+                    continuation.resume(result)
+                }
+            })
+        }
+    }
+
+    private fun parseResponse(res: Response): UploadResult {
+        val text = res.body.string()
+        val json = runCatching { AppJson.parseToJsonElement(text) }.getOrNull()
+        val statusFalse = ((json as? JsonObject)?.get("status") as? JsonPrimitive)?.contentOrNull == "false"
+        val url = json?.let { findUploadUrl(it) }
+        return when {
+            !res.isSuccessful -> UploadResult(error = errorMessage(json) ?: "HTTP ${res.code}")
+            statusFalse || url == null -> UploadResult(error = errorMessage(json) ?: "No URL in response")
+            else -> UploadResult(url = absolute(url))
+        }
     }
 
     /** The server answers in a few shapes ({url}, {data:{url}}, {data:{links:{url}}}…);

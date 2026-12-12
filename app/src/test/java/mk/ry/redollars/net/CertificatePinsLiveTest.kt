@@ -19,12 +19,10 @@ import javax.net.ssl.SSLPeerUnverifiedException
 
 /**
  * Live TLS handshake checks against the real hosts (needs network egress).
- * Set env LIVE_CERT_TESTS=false to skip them on an offline machine.
+ * Run explicitly with LIVE_CERT_TESTS=true; each host reports independently.
  */
 class CertificatePinsLiveTest {
-    private val hosts = listOf("rd.ry.mk", "up.ry.mk", "auth.ry.mk", "lsky.ry.mk", "bgm.tv", "lain.bgm.tv")
-
-    private fun liveEnabled(): Boolean = System.getenv("LIVE_CERT_TESTS") != "false"
+    private fun liveEnabled(): Boolean = System.getenv("LIVE_CERT_TESTS") == "true"
 
     private fun client(hosts: List<String>, pins: List<String>): OkHttpClient {
         val builder = CertificatePinner.Builder()
@@ -66,70 +64,22 @@ class CertificatePinsLiveTest {
         println("$label $host FAIL ${pinFailure!!.message?.lineSequence()?.first()} (surfaced as ${thrown.javaClass.simpleName})")
     }
 
-    /** The exact production client from AppModule connects to every pinned host. */
-    @Test
-    fun productionPinsConnect() {
+    // A host can alternate between authorized issuers. Test the deployed client,
+    // without assuming that a particular historical issuer is active today.
+    private fun production(host: String) {
         assumeTrue(liveEnabled())
-        val prod = AppModule.provideOkHttp()
-        hosts.forEach { host ->
-            val code = get(prod, host)
-            println("PROD $host HTTPS $code")
-            assertTrue(code in 100..599)
-        }
+        val prod = AppModule.provideOkHttp().newBuilder().followRedirects(false).build()
+        val code = get(prod, host)
+        println("PROD $host HTTPS $code")
+        assertTrue(code in 100..599)
     }
 
-    /** v1.4.1 shipped YE1+YE2 only for *.ry.mk: that still matches up.ry.mk (back on YE1)
-     *  but cannot connect to rd.ry.mk after the 2026-12-02 ZeroSSL switch. */
-    @Test
-    fun v141PinsFailOnRdRyMk() {
-        assumeTrue(liveEnabled())
-        val v141 = listOf(
-            "sha256/brzvtCELCIZUo4sD/qPX0ccRtPsd3DY6RfmxpOU9oB4=",
-            "sha256/s/tdAOmUzd8syaTuqfgGvFcn6DzA5Cmb+Vby1ST+U3Y=",
-        )
-        assertPinFailure(client(listOf("rd.ry.mk"), v141), "rd.ry.mk", "V1.4.1")
-    }
-
-    /** v1.4.2 shipped YE1+YE2+WE1+R4 for *.ry.mk: rd.ry.mk moved to ZeroSSL on 2026-12-02 and must reject it. */
-    @Test
-    fun v142PinsFailOnRdRyMk() {
-        assumeTrue(liveEnabled())
-        val v142 = listOf(
-            "sha256/brzvtCELCIZUo4sD/qPX0ccRtPsd3DY6RfmxpOU9oB4=",
-            "sha256/s/tdAOmUzd8syaTuqfgGvFcn6DzA5Cmb+Vby1ST+U3Y=",
-            "sha256/kIdp6NNEd8wsugYyyIYFsi1ylMCED3hZbSR8ZFsa/A4=",
-            "sha256/mEflZT5enoR1FuXLgYYGqnVEoZvmf9c2bVBpiOjYQ0c=",
-        )
-        assertPinFailure(client(listOf("rd.ry.mk"), v142), "rd.ry.mk", "V1.4.2")
-    }
-
-    /** Each new ZeroSSL pin alone is enough for rd.ry.mk (intermediate and Sectigo E46 backup). */
-    @Test
-    fun zeroSslPinsEachConnectRdRyMk() {
-        assumeTrue(liveEnabled())
-        listOf(
-            "ZeroSSL-CA2" to "sha256/xwyjb5aN7tSRWj02XSZa2cKGLxXLdKHUBfLT/7twjhQ=",
-            "Sectigo-E46" to "sha256/sLVjNUaFYfW7n6EtgBeEpjOlcnBdNPMrZDRF36iwBdE=",
-        ).forEach { (label, pin) ->
-            val code = get(client(listOf("rd.ry.mk"), listOf(pin)), "rd.ry.mk")
-            println("$label-ONLY rd.ry.mk HTTPS $code")
-            assertTrue(code in 100..599)
-        }
-    }
-
-    /** Each GTS pin alone is enough for lsky.ry.mk (currently on WE1; intermediate and root backup both work). */
-    @Test
-    fun gtsPinsEachConnectLskyRyMk() {
-        assumeTrue(liveEnabled())
-        listOf(
-            "WE1" to "sha256/kIdp6NNEd8wsugYyyIYFsi1ylMCED3hZbSR8ZFsa/A4=",
-            "GTS-R4" to "sha256/mEflZT5enoR1FuXLgYYGqnVEoZvmf9c2bVBpiOjYQ0c=",
-        ).forEach { (label, pin) ->
-            val code = get(client(listOf("lsky.ry.mk"), listOf(pin)), "lsky.ry.mk")
-            println("$label-ONLY lsky.ry.mk HTTPS $code")
-            assertTrue(code in 100..599)
-        }
-    }
+    @Test fun backend() = production("rd.ry.mk")
+    @Test fun uploads() = production("up.ry.mk")
+    @Test fun authentication() = production("auth.ry.mk")
+    @Test fun media() = production("lsky.ry.mk")
+    @Test fun bangumi() = production("bgm.tv")
+    @Test fun avatars() = production("lain.bgm.tv")
 
     /** Obsolete leaf pins (pre-v1.4.1 *.ry.mk leaves) are rejected by every ry.mk host. */
     @Test
