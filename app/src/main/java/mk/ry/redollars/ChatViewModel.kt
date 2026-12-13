@@ -1,5 +1,11 @@
 package mk.ry.redollars
 
+import androidx.core.content.edit
+import kotlinx.coroutines.flow.first
+import mk.ry.redollars.auth.AuthChecks
+import mk.ry.redollars.net.PostOutcome
+import mk.ry.redollars.data.MessageRepository.AuthValidation
+import mk.ry.redollars.auth.LoginAuthPolicy.Stage
 import android.content.ContentValues
 import android.content.Context
 import android.net.Uri
@@ -78,11 +84,12 @@ class ChatViewModel @Inject constructor(
     private val displaySettings: DisplaySettings,
     val youtubePlayer: ListenYoutubeController,
     @param:ApplicationContext private val appContext: Context,
+    private val site: mk.ry.redollars.net.SiteSession,
     private val savedState: SavedStateHandle,
 ) : ViewModel() {
     private val sessionHintPrefs =
         appContext.getSharedPreferences("session_hint", Context.MODE_PRIVATE)
-    /** True if login completed on a previous launch; drives silent auto-login on open. */
+    /** Migration hint for older builds without a native session. */
     val hadPriorSession: Boolean = sessionHintPrefs.getBoolean("had_session", false)
 
     // ---- Observable state from the repository ----
@@ -183,7 +190,7 @@ class ChatViewModel @Inject constructor(
         composerRevision++
         composerValue = value
         savedState[composerDraftKey] = value.text
-        draftPrefs.edit().putString(composerDraftKey, value.text).apply()
+        draftPrefs.edit().putLong("owner", draftOwner ?: 0L).putString(composerDraftKey, value.text).apply()
     }
 
     /** Clear draft after successful send */
@@ -214,10 +221,6 @@ class ChatViewModel @Inject constructor(
     val backendAuthExpired: Boolean get() = session != null && !authReady
     /** Non-null asks the host to load the rymk-auth start URL in the login WebView. */
     var oauthRequestUrl by mutableStateOf<String?>(null); private set
-    /** Non-null asks the host to reload the shared WebView to this URL — used to return
-     *  it to the Bangumi origin after rymk-auth navigated it away, so same-origin
-     *  posting works again. */
-    var webViewReloadUrl by mutableStateOf<String?>(null); private set
     /** Per-request nonce for the in-flight rymk-auth popup; the returned token's `state`
      *  must match it or we reject the message. */
     private var authNonce: String? = null
@@ -233,7 +236,7 @@ class ChatViewModel @Inject constructor(
     private val pendingSends: ArrayDeque<PendingSend> = ArrayDeque()
     private val failedSends = SendRecovery()
     val failedSendCount get() = failedSends.size
-    private var draftOwner: Long? = null
+    private var draftOwner: Long? = draftPrefs.getLong("owner", 0).takeIf { it > 0 }
     private var composerRevision = 0L
 
     private fun composerFree() = composerValue.text.isEmpty() && editing == null &&
@@ -266,11 +269,12 @@ class ChatViewModel @Inject constructor(
     /** Bind our FCM token to this account once the backend Bearer token is ready.
      *  Silently a no-op when Firebase isn't configured (no google-services.json). */
     private fun registerPush() {
+        val generation = authGeneration
         if (com.google.firebase.FirebaseApp.getApps(appContext).isEmpty()) return
         com.google.firebase.messaging.FirebaseMessaging.getInstance().token
             .addOnSuccessListener { token ->
                 viewModelScope.launch {
-                    if (ensureBackendAuth()) repo.registerPushToken(token)
+                    if (generation == authGeneration && authReady) repo.registerPushToken(token)
                 }
             }
     }
@@ -278,7 +282,16 @@ class ChatViewModel @Inject constructor(
     fun start() {
         if (started) return
         started = true
-        repo.connect(uid = 0) // anonymous read connection until the user logs in
+        val saved = site.restore()
+        if (saved != null) acceptSession(saved, interactive = false)
+        else {
+            repo.connect(uid = 0)
+            if (hadPriorSession) {
+                sendStatus = "请重新登录一次以恢复发帖，仍可阅读缓存"
+                sessionHintPrefs.edit { putBoolean("had_session", false) }
+            }
+        }
+        runCatching { connectivity?.registerDefaultNetworkCallback(networkCallback) }
         listenRepo.start()
     }
 
@@ -291,15 +304,19 @@ class ChatViewModel @Inject constructor(
         noteSend("正在重新连接…")
     }
 
-    fun onLoggedIn(info: SessionInfo) {
-        val sameUser = session?.uid == info.uid
-        // A WebView recreation can replay the session probe while the same user's
-        // login/OAuth work is still active. Do not restart that work or mint a new
-        // nonce, but do allow a genuinely new session after stale work is canceled.
-        if (sameUser && (authNonce != null || loginJob?.isActive == true || authValidationJob?.isActive == true)) {
+    fun onLoggedIn(info: SessionInfo, cookies: String, agent: String) {
+        if (!showLogin || authNonce != null || authValidationJob?.isActive == true) return
+        if (!site.replace(info, cookies, agent)) {
+            loginError = true
             return
         }
+        acceptSession(info, interactive = true)
+    }
 
+    private fun acceptSession(info: SessionInfo, interactive: Boolean) {
+        resetChecks()
+        repo.suspendPrivileges()
+        val sameUser = session?.uid == info.uid
         if (!sameUser) {
             authGeneration++
             authValidationJob?.cancel(); authValidationJob = null
@@ -310,72 +327,41 @@ class ChatViewModel @Inject constructor(
             // A different Bangumi account must never inherit the previous
             // account's backend token. Keep the persisted token on cold start,
             // where there is no previous session to switch away from.
-            if (session != null) repo.clearAuthTokens()
+            if (session != null || (draftOwner != null && draftOwner != info.uid)) {
+                repo.clearAccountState()
+                repo.clearAuthTokens()
+            }
             if (draftOwner != null && draftOwner != info.uid) {
                 returnToLive()
                 cancelUploads()
                 pendingSends.clear()
+                ambiguousBodies.clear()
                 failedSends.clear()
                 replyTo = null
                 editing = null
                 setComposer("")
             }
             draftOwner = info.uid
-        } else if (authNonce != null) {
-            // The previous request is stale (for example, its timeout or dismiss
-            // path cleared the URL but left the marker). Allow a fresh request.
-            authNonce = null
-            reauthTimeoutJob?.cancel(); reauthTimeoutJob = null
         }
-
+        draftPrefs.edit { putLong("owner", info.uid) }
         session = info
         authReady = false
-        authStage = mk.ry.redollars.auth.LoginAuthPolicy.Stage.Checking
-        // Remember we have a session so future launches auto-login silently on open.
-        sessionHintPrefs.edit().putBoolean("had_session", true).apply()
+        authStage = Stage.Checking
+        sessionHintPrefs.edit { putBoolean("had_session", true) }
+        repo.connect(info.uid, info.name)
+        val epoch = site.generation
         loginJob?.cancel()
-        val generation = authGeneration
         loginJob = viewModelScope.launch {
-            // The page-extracted name is the login slug (or a uid fallback), NOT the
-            // display nickname — resolve the real one from the backend profile cache
-            // before joining, or other clients would show the wrong name for our
-            // typing frames and reactions.
-            val profile = repo.fetchUserProfile(info.uid)
-            if (generation != authGeneration || session?.uid != info.uid) return@launch
-            val nickname = profile?.nickname?.takeIf { it.isNotBlank() } ?: info.name
-            val avatar = profile?.avatar?.let { it.medium ?: it.large ?: it.small }
+            val profile = repo.fetchUserProfile(info.uid) ?: return@launch
+            if (epoch != site.generation || session?.uid != info.uid) return@launch
+            val nickname = profile.nickname.takeIf { it.isNotBlank() } ?: info.name
+            val avatar = profile.avatar?.let { it.medium ?: it.large ?: it.small }
             session = info.copy(name = nickname)
-            log("Session ready: uid=${info.uid} nickname=$nickname (profile=${profile != null})")
-            // Re-identify + join (share presence) so our typing/presence is attributed.
             repo.connect(info.uid, nickname, avatar)
-
-            // Reuse a persisted RD token. A persisted rymk JWT is also accepted as
-            // a temporary fallback, then upgraded silently to a long-lived RD token.
-            when (repo.validateAuthTokenWithRetry(info.uid)) {
-                MessageRepository.AuthValidation.Valid -> {
-                    if (generation != authGeneration || session?.uid != info.uid) return@launch
-                    backendAuthReady("stored token")
-                    if (repo.hasStoredRymkToken()) startStoredTokenUpgrade(generation)
-                }
-                MessageRepository.AuthValidation.Invalid -> {
-                    if (generation == authGeneration && session?.uid == info.uid) requestReauth()
-                }
-                MessageRepository.AuthValidation.NetworkError -> {
-                    if (generation != authGeneration || session?.uid != info.uid) return@launch
-                    authReady = false
-                    showLogin = false
-                    authStage = mk.ry.redollars.auth.LoginAuthPolicy.Stage.Idle
-                    log("Backend auth validation failed (network); keeping stored token")
-                    sendStatus = "网络波动，授权稍后自动重试"
-                    startPeriodicAuthCheck()
-                    if (repo.hasStoredRymkToken()) startStoredTokenUpgrade(generation)
-                }
-            }
         }
+        checkBackend(interactive)
     }
 
-    /** Trigger the rymk-auth OAuth flow to obtain a fresh backend JWT. Used both on
-     * first login and to auto-recover when a stored token has expired mid-session. */
     private var reauthTimeoutJob: Job? = null
 
     private fun requestReauth() {
@@ -386,10 +372,13 @@ class ChatViewModel @Inject constructor(
     /** Start a new OAuth attempt. The URL changes on every attempt so Compose's
      * LaunchedEffect always loads a fresh flow instead of racing WebView.reload(). */
     private fun beginReauth() {
+        resetChecks()
+        loginError = false
         authGeneration++
         authValidationJob?.cancel(); authValidationJob = null
         authUpgradeJob?.cancel(); authUpgradeJob = null
         reauthTimeoutJob?.cancel()
+        repo.suspendPrivileges()
         authNonce = java.util.UUID.randomUUID().toString()
         showLogin = true
         oauthRequestUrl = mk.ry.redollars.net.Config.rymkAuthStartUrl(authNonce!!)
@@ -410,6 +399,9 @@ class ChatViewModel @Inject constructor(
     }
 
     fun retryAuth() {
+        loginError = false
+        loginAttempt++
+        if (session == null) return
         beginReauth()
         log("Retrying rymk-auth…")
     }
@@ -417,12 +409,13 @@ class ChatViewModel @Inject constructor(
     /** Main-screen "继续授权" banner: finish an interrupted component authorization
      *  (or open the Bangumi login first when there is no session). */
     fun resumeAuth() {
+        if (authDeferred) { checkBackend(); return }
         if (session == null) { showLogin = true; return }
         beginReauth()
         log("Resuming rymk-auth from banner")
     }
 
-    /** Mark the current backend token usable and restore the WebView to Bangumi. */
+    /** Mark the current backend token usable. */
     private fun backendAuthReady(source: String) {
         val previous = authStage
         authReady = true
@@ -432,10 +425,9 @@ class ChatViewModel @Inject constructor(
         setAuthPending(false)
         if (mk.ry.redollars.auth.LoginAuthPolicy.announceDone(previous)) sendStatus = "组件授权完成，可以正常使用了"
         showLogin = false
-        webViewReloadUrl = mk.ry.redollars.net.Config.DOLLARS_URL
+        if (sendStatus == "请继续授权以启用编辑和推送") sendStatus = null
         log("Backend auth ready ($source)")
         registerPush()
-        startPeriodicAuthCheck()
     }
 
     /** Retry upgrading a persisted rymk JWT without reopening the login page. */
@@ -447,13 +439,13 @@ class ChatViewModel @Inject constructor(
                 if (generation != authGeneration) return@launch
                 when (result) {
                     is TokenLoginResult.Valid -> {
-                        log("Stored rymk-auth JWT upgraded to a persistent RD token")
+                        checkBackend()
                         break
                     }
                     TokenLoginResult.Invalid -> {
                         if (generation == authGeneration && session != null) {
                             authReady = false
-                            requestReauth()
+                            authStage = Stage.Idle
                             sendStatus = "授权已过期，请重新授权"
                         }
                         break
@@ -468,27 +460,91 @@ class ChatViewModel @Inject constructor(
         }
     }
 
-    /** Re-validate the stored backend token before a token-gated action (edit/delete).
-     *  On expiry it drops the token and opens the login WebView to auto-recover auth. */
-    private suspend fun ensureBackendAuth(): Boolean {
-        val uid = session?.uid ?: return false
-        when (repo.validateAuthTokenWithRetry(uid)) {
-            MessageRepository.AuthValidation.Valid -> {
-                authReady = true
-                if (repo.hasStoredRymkToken()) startStoredTokenUpgrade(authGeneration)
-                return true
-            }
-            MessageRepository.AuthValidation.Invalid -> {
-                authReady = false
-                requestReauth()
-                sendStatus = "授权已过期，请在弹出的登录页完成授权后重试"
-            }
-            MessageRepository.AuthValidation.NetworkError -> {
-                authReady = false
-                sendStatus = "无法连接服务器，请稍后重试"
+    var loginError by mutableStateOf(false)
+    var loginAttempt by androidx.compose.runtime.mutableIntStateOf(0)
+        private set
+    var authDeferred by mutableStateOf(false)
+        private set
+    private val checks = AuthChecks(viewModelScope)
+    private val connectivity = appContext.getSystemService(android.net.ConnectivityManager::class.java)
+    private val networkCallback = object : android.net.ConnectivityManager.NetworkCallback() {
+        private var validated: android.net.Network? = null
+        override fun onLost(network: android.net.Network) {
+            if (network == validated) validated = null
+        }
+        override fun onCapabilitiesChanged(network: android.net.Network, caps: android.net.NetworkCapabilities) {
+            if (!caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+                validated = null
+            } else if (network != validated) {
+                validated = network
+                viewModelScope.launch { if (!showLogin) checkBackend() }
             }
         }
-        return false
+    }
+
+    override fun onCleared() {
+        runCatching { connectivity?.unregisterNetworkCallback(networkCallback) }
+    }
+
+    private fun resetChecks() {
+        checks.reset()
+        periodicAuthJob?.cancel()
+        authDeferred = false
+    }
+
+    private fun scheduleCheck(wait: Long) {
+        periodicAuthJob?.cancel()
+        periodicAuthJob = viewModelScope.launch {
+            delay(wait)
+            if (!showLogin) checkBackend()
+        }
+    }
+
+    private fun checkBackend(interactive: Boolean = false): kotlinx.coroutines.Deferred<Boolean>? {
+        val uid = session?.uid ?: return null
+        if (authNonce != null || (showLogin && !interactive)) return null
+        val generation = authGeneration
+        return checks.run {
+            periodicAuthJob?.cancel()
+            val result = repo.validateAuthToken(uid)
+            if (generation != authGeneration || session?.uid != uid) return@run false
+            when (result) {
+                AuthValidation.Valid -> {
+                    authDeferred = false
+                    checks.success()
+                    if (!authReady || interactive) backendAuthReady("verified")
+                    scheduleCheck(30 * 60_000L)
+                    if (repo.hasStoredRymkToken() && authUpgradeJob?.isActive != true)
+                        startStoredTokenUpgrade(generation)
+                    true
+                }
+                AuthValidation.Invalid -> {
+                    authDeferred = false
+                    authReady = false
+                    authStage = Stage.Idle
+                    if (interactive && authValidationJob?.isActive != true) requestReauth()
+                    else {
+                        showLogin = false
+                        sendStatus = "请继续授权以启用编辑和推送"
+                    }
+                    false
+                }
+                AuthValidation.NetworkError -> {
+                    authReady = false
+                    authStage = Stage.Idle
+                    showLogin = false
+                    authDeferred = true
+                    scheduleCheck(checks.nextDelay())
+                    false
+                }
+            }
+        }
+    }
+
+    private suspend fun ensureBackendAuth(): Boolean {
+        val generation = authGeneration
+        val uid = session?.uid ?: return false
+        return checkBackend()?.await() == true && generation == authGeneration && session?.uid == uid
     }
 
     /** JWT captured from the rymk-auth popup (the `rymk_auth` postMessage in auth.ts),
@@ -502,9 +558,7 @@ class ChatViewModel @Inject constructor(
             }
             val expectedState = authNonce
             if (expectedState == null || state != expectedState) {
-                val got = state?.take(8)?.let { "$it…" } ?: "null"
-                val expected = expectedState?.take(8)?.let { "$it…" } ?: "null"
-                log("rymk-auth: ignoring token with mismatched state (expected $expected, got $got)")
+                log("Ignoring stale authorization callback")
                 return@launch
             }
 
@@ -520,61 +574,14 @@ class ChatViewModel @Inject constructor(
                 log("Exchanging rymk-auth token with backend")
                 val exchange = repo.exchangeRymkToken(token)
                 if (generation != authGeneration || session?.uid != uidForValidation) return@launch
-                when (exchange) {
-                    is TokenLoginResult.Valid -> {
-                        log("Backend returned a persistent RD token")
-                        when (repo.validateAuthTokenWithRetry(uidForValidation ?: 0L)) {
-                            MessageRepository.AuthValidation.Valid -> backendAuthReady("token-login")
-                            MessageRepository.AuthValidation.Invalid -> {
-                                authReady = false
-                                log("Backend auth validation FAILED after token-login")
-                                sendStatus = "授权失败，请重试"
-                                requestReauth()
-                            }
-                            MessageRepository.AuthValidation.NetworkError -> {
-                                authReady = false
-                                showLogin = false
-                                authStage = mk.ry.redollars.auth.LoginAuthPolicy.Stage.Idle
-                                webViewReloadUrl = mk.ry.redollars.net.Config.DOLLARS_URL
-                                log("Persistent RD token validation deferred (network error)")
-                                sendStatus = "网络波动，授权稍后自动重试"
-                                startPeriodicAuthCheck()
-                            }
-                        }
-                    }
-                    TokenLoginResult.Invalid -> {
-                        authReady = false
-                        log("Backend rejected the rymk-auth token")
-                        sendStatus = "授权失败，请重试"
-                        requestReauth()
-                    }
-                    TokenLoginResult.Error -> {
-                        // exchangeRymkToken persists the JWT in this branch. Try it
-                        // directly so a temporary token-login outage does not force
-                        // the user to authorize again.
-                        log("Backend token-login unavailable; validating JWT fallback")
-                        when (repo.validateAuthTokenWithRetry(uidForValidation ?: 0L)) {
-                            MessageRepository.AuthValidation.Valid -> {
-                                backendAuthReady("rymk JWT fallback")
-                                startStoredTokenUpgrade(generation)
-                            }
-                            MessageRepository.AuthValidation.Invalid -> {
-                                authReady = false
-                                sendStatus = "授权失败，请重试"
-                                requestReauth()
-                            }
-                            MessageRepository.AuthValidation.NetworkError -> {
-                                authReady = false
-                                showLogin = false
-                                authStage = mk.ry.redollars.auth.LoginAuthPolicy.Stage.Idle
-                                webViewReloadUrl = mk.ry.redollars.net.Config.DOLLARS_URL
-                                log("Backend auth validation deferred (network error); JWT kept")
-                                sendStatus = "网络波动，授权稍后自动重试"
-                                startPeriodicAuthCheck()
-                                startStoredTokenUpgrade(generation)
-                            }
-                        }
-                    }
+                if (exchange == TokenLoginResult.Invalid) {
+                    authReady = false
+                    authStage = Stage.Idle
+                    showLogin = false
+                    sendStatus = "授权失败，请重试"
+                } else {
+                    // A failed exchange leaves the JWT available for direct validation.
+                    checkBackend(interactive = true)?.await()
                 }
             }
         }
@@ -583,37 +590,12 @@ class ChatViewModel @Inject constructor(
     /** Bangumi's data_ignore_users as harvested from a logged-in WebView page. */
     fun onIgnoreUsers(list: List<String>) = repo.setSiteIgnoreList(list)
 
-    /** Host consumed [webViewReloadUrl] (reloaded the WebView); clear the request. */
-    fun onWebViewReloaded() {
-        webViewReloadUrl = null
-    }
-
-    /** Sign out: drop the backend token, forget the session hint (so the next launch
-     *  won't silently auto-login), clear Bangumi cookies so the WebView session is gone,
-     *  reset the shared WebView to a logged-out page, and fall back to the anonymous
-     *  read connection. Posting/edit/delete lock again until the user logs back in. */
-    private fun startPeriodicAuthCheck() {
-        periodicAuthJob?.cancel()
-        periodicAuthJob = viewModelScope.launch {
-            while (true) {
-                kotlinx.coroutines.delay(30 * 60 * 1000L) // 30 minutes
-                val uid = session?.uid ?: continue
-                when (repo.validateAuthTokenWithRetry(uid, maxRetries = 1)) {
-                    MessageRepository.AuthValidation.Invalid -> {
-                        log("Periodic auth check: token invalid, requesting reauth")
-                        requestReauth()
-                        break
-                    }
-                    MessageRepository.AuthValidation.NetworkError -> {
-                        log("Periodic auth check: network error, will retry next cycle")
-                    }
-                    else -> { /* Valid, continue */ }
-                }
-            }
-        }
-    }
-
     fun logout() {
+        loginError = false
+        sendStatus = null
+        resetChecks()
+        site.clear()
+        reauthTimeoutJob?.cancel()
         loginJob?.cancel(); loginJob = null
         authValidationJob?.cancel(); authValidationJob = null
         authUpgradeJob?.cancel(); authUpgradeJob = null
@@ -636,26 +618,25 @@ class ChatViewModel @Inject constructor(
         showAccount = false
         showLogin = false
         failedSends.clear()
+        claimed.clear()
         pendingSends.clear()
+        ambiguousBodies.clear()
         replyTo = null
         editing = null
         setComposer("")
         discardVoiceDraft()
         stopTyping()
-        val cm = android.webkit.CookieManager.getInstance()
-        cm.removeAllCookies { _ ->
-            cm.flush()
-            webViewReloadUrl = "${mk.ry.redollars.net.Config.BGM_HOST}/login"
+        runCatching {
+            val cm = android.webkit.CookieManager.getInstance()
+            cm.removeAllCookies { cm.flush() }
         }
-        webViewReloadUrl = "${mk.ry.redollars.net.Config.BGM_HOST}/login"
         repo.connect(uid = 0)
         log("Logged out")
     }
 
-    /** User closed the login overlay; abandon any in-flight rymk-auth request. If a
-     *  Bangumi session already exists, return the WebView to the Bangumi origin so
-     *  posting still works (rymk-auth may have navigated it to bgm.tv/auth.ry.mk). */
     fun dismissLogin() {
+        resetChecks()
+        loginError = false
         authGeneration++
         reauthTimeoutJob?.cancel(); reauthTimeoutJob = null
         authValidationJob?.cancel(); authValidationJob = null
@@ -664,7 +645,7 @@ class ChatViewModel @Inject constructor(
         authNonce = null
         authStage = mk.ry.redollars.auth.LoginAuthPolicy.Stage.Idle
         authTimedOut = false
-        if (session != null) webViewReloadUrl = mk.ry.redollars.net.Config.DOLLARS_URL
+        if (session != null) scheduleCheck(1000)
     }
 
     // ---- Composer typing signals: start immediately, stop after 2.5s idle or on send. ----
@@ -1186,7 +1167,10 @@ class ChatViewModel @Inject constructor(
     fun setForeground(active: Boolean) {
         repo.setForeground(active)
         // Back in front: re-sync listen-together now instead of waiting for the next poll.
-        if (active) listenRepo.onAppForeground()
+        if (active) {
+            listenRepo.onAppForeground()
+            if (!showLogin) checkBackend()
+        }
     }
 
     fun externalLog(line: String) = log(line)
@@ -1243,7 +1227,7 @@ class ChatViewModel @Inject constructor(
     }
 
     /**
-     * Called right before the WebView fires the in-page fetch. Returns the full
+     * Prepare a single native post. Returns the full
      * outgoing body: replies are `[quote=<id>][/quote]<text>` (sendMessage.ts parity).
      */
     fun beginSend(text: String): String {
@@ -1261,7 +1245,7 @@ class ChatViewModel @Inject constructor(
         discardVoiceDraft()
         setComposer("")
         pendingSends.addLast(PendingSend(++pendingSendSeq, body))
-        setDebugStatus("Posting via WebView…")
+        setDebugStatus("Posting…")
         return body
     }
     fun beginSendWithId(text: String): Pair<String, Long> {
@@ -1274,66 +1258,61 @@ class ChatViewModel @Inject constructor(
         sendStatus = message
     }
 
-    fun onWebPostResult(json: String) {
-        viewModelScope.launch(Dispatchers.Main.immediate) {
-            val obj = runCatching { AppJson.parseToJsonElement(json).jsonObject }.getOrNull()
-            var ok = obj?.get("ok")?.jsonPrimitive?.booleanOrNull ?: false
-            val status = obj?.get("status")?.jsonPrimitive?.intOrNull ?: -1
-            val head = obj?.get("head")?.jsonPrimitive?.contentOrNull.orEmpty().replace("\n", " ")
-            val url = obj?.get("url")?.jsonPrimitive?.contentOrNull.orEmpty()
-            val pendingId = obj?.get("pendingId")?.jsonPrimitive?.let { runCatching { it.content.toLong() }.getOrNull() } ?: obj?.get("id")?.jsonPrimitive?.let { runCatching { it.content.toLong() }.getOrNull() }
-            log("WebView POST -> ok=$ok status=$status url=${url.take(80)} head=${head.take(80)} pendingId=$pendingId")
-            val pending = when {
-                pendingId != null -> pendingSends.find { it.id == pendingId }
-                else -> pendingSends.firstOrNull()
-            }
-            if (pending == null) {
-                // The send was already resolved (duplicate deliver): falling back to
-                // the queue head would remove a still-pending send by mistake.
-                log("WebView POST for unknown pendingId=$pendingId — ignoring")
+    fun send(text: String) {
+        val uid = session?.uid ?: return noteSend("请先登录")
+        val epoch = site.generation
+        val baseline = if (browsingHistory) 0L else messages.value.maxOfOrNull { it.id } ?: 0L
+        val (body, id) = beginSendWithId(text)
+        // Identical messages can share the same echo. Never confirm one using the other.
+        if (pendingSends.count { it.text == body } > 1) ambiguousBodies.add(body)
+        viewModelScope.launch {
+            val result = site.post(uid, epoch, body)
+            val pending = pendingSends.find { it.id == id } ?: return@launch
+            if (draftOwner != uid) return@launch
+            if (result == PostOutcome.Sent && site.restore() != null) {
+                finishSend(pending)
+                setDebugStatus("Posted")
                 return@launch
             }
-            val pendingBody = pending.text
-            if (status == 401 || status == 403 || url.contains("/login", ignoreCase = true)) {
-                recoverSend(pendingBody)
-                pendingSends.remove(pending)
-                cancelUploads()
+            val confirmed = result == PostOutcome.Unknown && baseline > 0 &&
+                kotlinx.coroutines.withTimeoutOrNull(10_000L) {
+                    messages.first { list ->
+                        body !in ambiguousBodies && list.any { it.id > baseline && it.uid == uid && it.message == body && claimed.add(it.id) }
+                    }
+                } != null
+            if (!finishSend(pending) || draftOwner != uid) return@launch
+            if (claimed.size > 256) claimed.remove(claimed.first())
+            if (result != PostOutcome.Sent && !confirmed) {
+                if (result == PostOutcome.Unknown) failedSends.failed(body, false) else recoverSend(body)
+                sendStatus = when (result) {
+                    PostOutcome.Unknown -> "发送结果不明，请先核对历史，再决定是否恢复消息"
+                    PostOutcome.Expired -> "网站登录已失效，请重新登录"
+                    else -> "发送未完成，请检查后重试"
+                }
+            }
+            if (epoch == site.generation && (result == PostOutcome.Expired || site.restore() == null)) {
+                site.clear()
+                repo.suspendPrivileges()
+                resetChecks()
+                authGeneration++
+                authUpgradeJob?.cancel()
+                authValidationJob?.cancel()
                 session = null
                 authReady = false
-                sendStatus = "登录已过期，请重新登录后再发"
-                showLogin = true
-                webViewReloadUrl = "${mk.ry.redollars.net.Config.BGM_HOST}/login"
-                return@launch
+                cancelUploads()
+                repo.connect(0)
+                sendStatus = "网站登录已失效，请重新登录"
             }
-            val lowerHead = head.lowercase()
-            val looksLikeHtml = head.trimStart().startsWith("<", ignoreCase = true) || "<html" in lowerHead || "<!doctype" in lowerHead
-            if (ok && looksLikeHtml) {
-                log("WebView POST looks like HTML despite ok=true — treating as failure")
-                ok = false
-            }
-            if (!ok) {
-                recoverSend(pendingBody)
-                pendingSends.remove(pending)
-                sendStatus = if (looksLikeHtml) "Post failed (server returned HTML)" else "Post failed (status=$status)"
-                return@launch
-            }
-            setDebugStatus("Posted; confirming…")
-            val confirmed = confirmLoop(session?.uid ?: 0, pendingBody)
-            if (!pendingSends.remove(pending)) return@launch
-            setDebugStatus(
-                if (confirmed != null) "Confirmed (id=${confirmed.id})" else "Posted; awaiting WS echo",
-            )
         }
     }
 
-    /** Fallback confirm (WS new_messages usually wins first); repo upserts the result. */
-    private suspend fun confirmLoop(uid: Long, content: String): MessageDto? {
-        repeat(12) { attempt ->
-            if (attempt > 0) delay((250L + attempt * 125).coerceAtMost(1000))
-            val m = repo.confirm(uid, content)
-            if (m != null) return m
-        }
-        return null
+    private val claimed = linkedSetOf<Long>()
+    private val ambiguousBodies = mutableSetOf<String>()
+
+    private fun finishSend(pending: PendingSend): Boolean {
+        if (!pendingSends.remove(pending)) return false
+        if (pendingSends.none { it.text == pending.text }) ambiguousBodies.remove(pending.text)
+        return true
     }
 
     private fun log(line: String) {
@@ -1347,6 +1326,4 @@ class ChatViewModel @Inject constructor(
         const val MAX_VOICE_SECONDS = 600 // safety cap on a single recording
     }
 
-    // No onCleared: the repository is an app-scoped singleton — its WebSocket is
-    // quiesced by setForeground(false), not torn down with the ViewModel.
 }

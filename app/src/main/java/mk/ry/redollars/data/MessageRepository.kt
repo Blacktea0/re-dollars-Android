@@ -1,5 +1,6 @@
 package mk.ry.redollars.data
 
+import kotlinx.coroutines.ensureActive
 import android.content.SharedPreferences
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -78,7 +79,7 @@ class MessageRepository @Inject constructor(
 
     init {
         listen.bindWebSocket(ws)
-        listen.setAuthToken(prefs.getString(PREF_AUTH_TOKEN, null))
+        listen.setAuthToken(null)
     }
 
     /** How many of the newest cached rows the UI shows; grows as the user pages up. */
@@ -368,8 +369,8 @@ class MessageRepository @Inject constructor(
         uploads.uploadImage(
             filePart,
             fileName,
-            uploadAuthToken?.takeIf { jwtPattern.matches(it) }
-                ?: authToken?.takeIf { jwtPattern.matches(it) },
+            uploadAuthToken?.takeIf { verified && jwtPattern.matches(it) }
+                ?: authToken?.takeIf { verified && jwtPattern.matches(it) },
         )
 
     /** Upload any non-image file (voice, video, documents) — no auth needed. */
@@ -423,6 +424,8 @@ class MessageRepository @Inject constructor(
     // ---- Backend auth token (long-lived Bearer; unlocks edit/delete) ----
 
     @Volatile
+    private var verified = false
+    @Volatile
     private var authToken: String? = prefs.getString(PREF_AUTH_TOKEN, null)
     @Volatile
     private var uploadAuthToken: String? = prefs.getString(PREF_UPLOAD_AUTH_TOKEN, null)
@@ -432,15 +435,17 @@ class MessageRepository @Inject constructor(
 
     @Synchronized
     fun setAuthToken(token: String?) {
-        val wasNull = authToken == null
         authRevision++
         authToken = token
         prefs.edit().putString(PREF_AUTH_TOKEN, token).apply()
-        listen.setAuthToken(token)
-        // If token became valid after being null, ensure WS is re-identified
-        if (wasNull && token != null && ownUid != 0L) {
-            ws.connect(ownUid, null, null)
-        }
+        verified = false
+        listen.setAuthToken(null)
+    }
+
+    @Synchronized
+    fun suspendPrivileges() {
+        verified = false
+        listen.setAuthToken(null)
     }
 
     /** Persist the rymk-auth JWT separately for upload. The RD backend token
@@ -506,9 +511,11 @@ class MessageRepository @Inject constructor(
             // Persist the captured JWT before the network exchange so a process
             // death during token-login still has a recoverable credential.
             setAuthToken(token)
-            if (token.isJwtLike()) setUploadAuthToken(token)
+            setUploadAuthToken(token.takeIf { it.isJwtLike() })
             val (_, revision) = authSnapshot()
-            when (val result = tokenLoginWithRetry(token, maxRetries)) {
+            val result = tokenLoginWithRetry(token, maxRetries)
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            when (result) {
                 is TokenLoginResult.Valid -> {
                     if (isCurrentAuthRevision(revision)) setAuthToken(result.token)
                     result
@@ -531,7 +538,9 @@ class MessageRepository @Inject constructor(
             val (token, revision) = authSnapshot()
             val jwt = token?.takeIf { it.isJwtLike() } ?: return@withLock null
             if (isCurrentAuthRevision(revision)) setUploadAuthToken(jwt)
-            when (val result = tokenLoginWithRetry(jwt, maxRetries)) {
+            val result = tokenLoginWithRetry(jwt, maxRetries)
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            when (result) {
                 is TokenLoginResult.Valid -> {
                     if (isCurrentAuthRevision(revision)) setAuthToken(result.token)
                     result
@@ -547,49 +556,31 @@ class MessageRepository @Inject constructor(
     private suspend fun validateAuthTokenUnlocked(expectUid: Long): AuthValidation {
         val (token, revision) = authSnapshot()
         token ?: return AuthValidation.Invalid
-        return when (val r = rest.authMe(token)) {
-            is AuthMeResult.Valid -> {
-                if (expectUid != 0L && r.user.id != 0L && r.user.id != expectUid) {
-                    log("Auth uid mismatch: token uid=${r.user.id} vs expect $expectUid, treating as Valid and will reconcile")
-                }
-                AuthValidation.Valid
+        val fallback = uploadAuthToken?.takeIf { it != token && it.isJwtLike() }
+        val first = rest.authMe(token)
+        kotlinx.coroutines.currentCoroutineContext().ensureActive()
+        if (!isCurrentAuthRevision(revision)) return AuthValidation.NetworkError
+        val result = if (first == AuthMeResult.Invalid && fallback != null) {
+            // Only the long-lived token was rejected. Check the saved JWT independently.
+            rest.authMe(fallback)
+        } else first
+        kotlinx.coroutines.currentCoroutineContext().ensureActive()
+        return synchronized(this) {
+            if (!isCurrentAuthRevision(revision)) return@synchronized AuthValidation.NetworkError
+            if (first == AuthMeResult.Invalid && fallback != null && result != AuthMeResult.Invalid) {
+                setAuthToken(fallback)
             }
-            AuthMeResult.Invalid -> {
-                if (isCurrentAuthRevision(revision)) clearAuthTokens()
-                AuthValidation.Invalid
-            }
-            AuthMeResult.Error -> AuthValidation.NetworkError
+            val outcome = checkIdentity(expectUid, result)
+            verified = outcome == AuthValidation.Valid
+            listen.setAuthToken(if (verified) authToken else null)
+            if (result == AuthMeResult.Invalid) clearAuthTokens()
+            outcome
         }
     }
 
-    /** Validate the stored token: Valid when backend confirms it. A mismatch is
-     * logged but remains valid for compatibility with the existing uid namespace
-     * handling; only an explicit backend rejection clears the token. */
     suspend fun validateAuthToken(expectUid: Long): AuthValidation = authMutex.withLock {
         validateAuthTokenUnlocked(expectUid)
     }
-
-    /** Validate with exponential backoff retry for transient network errors. Keeps token on final NetworkError. */
-    suspend fun validateAuthTokenWithRetry(expectUid: Long, maxRetries: Int = 3): AuthValidation =
-        authMutex.withLock {
-            var attempt = 0
-            var delayMs = 1000L
-            var finalResult: AuthValidation
-            while (true) {
-                val result = validateAuthTokenUnlocked(expectUid)
-                if (result != AuthValidation.NetworkError || attempt >= maxRetries) {
-                    finalResult = result
-                    break
-                }
-                attempt++
-                // Full jitter + decorrelated
-                val jitter = kotlin.random.Random.nextLong(0, 1000) +
-                    kotlin.random.Random.nextLong(0, (delayMs / 2).coerceAtLeast(1L))
-                kotlinx.coroutines.delay(delayMs + jitter)
-                delayMs = (delayMs * 2 + kotlin.random.Random.nextLong(0, 1000)).coerceAtMost(16_000L)
-            }
-            finalResult
-        }
 
     // ---- FCM push ----
 
@@ -599,11 +590,12 @@ class MessageRepository @Inject constructor(
     /** Bind our FCM registration token to this account on the backend. No-op until
      *  the OAuth token exists; called again on every auth-ready and token rotation. */
     suspend fun registerPushToken(fcmToken: String) {
-        val token = authToken ?: return
+        val token = authToken?.takeIf { verified } ?: return
         // Retry with backoff for transient failures, decoupled from main auth flow
         var attempt = 0
         var delayMs = 1000L
         while (attempt < 3) {
+            if (!verified || token != authToken) return
             val ok = runCatching { rest.registerPush(fcmToken, token) }.getOrDefault(false)
             if (ok) {
                 log("Push token registered")
@@ -620,7 +612,7 @@ class MessageRepository @Inject constructor(
 
     /** Edit own message; Room is patched immediately, the WS echo re-enriches it. */
     suspend fun editMessage(id: Long, content: String): Boolean {
-        val token = authToken ?: return false
+        val token = authToken?.takeIf { verified } ?: return false
         val ok = runCatching { rest.editMessage(id, content, token) }.getOrDefault(false)
         if (ok) {
             dao.getById(id)?.let { row ->
@@ -634,7 +626,7 @@ class MessageRepository @Inject constructor(
 
     /** Delete own message; marked locally at once, the WS broadcast confirms. */
     suspend fun deleteMessage(id: Long): Boolean {
-        val token = authToken ?: return false
+        val token = authToken?.takeIf { verified } ?: return false
         val ok = runCatching { rest.deleteMessage(id, token) }.getOrDefault(false)
         if (ok) dao.markDeleted(id) else log("Delete failed (msg=$id)")
         return ok
@@ -904,3 +896,11 @@ class MessageRepository @Inject constructor(
         const val PREF_NAME_CACHE = "blocked_name_cache"
     }
 }
+
+internal fun checkIdentity(expected: Long, response: AuthMeResult): MessageRepository.AuthValidation =
+    when (response) {
+        is AuthMeResult.Valid -> if (expected > 0 && response.user.id == expected)
+            MessageRepository.AuthValidation.Valid else MessageRepository.AuthValidation.Invalid
+        AuthMeResult.Invalid -> MessageRepository.AuthValidation.Invalid
+        AuthMeResult.Error -> MessageRepository.AuthValidation.NetworkError
+    }

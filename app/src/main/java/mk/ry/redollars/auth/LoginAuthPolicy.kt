@@ -25,7 +25,7 @@ object LoginAuthPolicy {
         !loggedIn -> Hint(
             title = "第 1 步：登录 Bangumi",
             body = "登录后 App 会自动进行「组件授权」，需要等几秒到半分钟。" +
-                "看到「组件授权完成」之前请不要关闭页面或退出 App，否则无法发言。",
+                "看到「组件授权完成」之前请不要关闭页面或退出 App，否则编辑和推送暂不可用。",
             progress = false,
         )
         timedOut -> Hint(

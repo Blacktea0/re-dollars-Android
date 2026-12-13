@@ -56,7 +56,7 @@ fun LoginAuthHintCard(hint: LoginAuthPolicy.Hint, modifier: Modifier = Modifier)
 /** Main-screen banner shown when logged in but the component authorization is not
  *  finished (closed early, app killed mid-flow, or token expired). */
 @Composable
-fun AuthResumeBanner(onResume: () -> Unit, modifier: Modifier = Modifier) {
+fun AuthResumeBanner(onResume: () -> Unit, deferred: Boolean, modifier: Modifier = Modifier) {
     Surface(
         modifier = modifier.fillMaxWidth(),
         color = MaterialTheme.colorScheme.errorContainer,
@@ -66,12 +66,12 @@ fun AuthResumeBanner(onResume: () -> Unit, modifier: Modifier = Modifier) {
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                "组件授权未完成，暂时无法发言",
+                if (deferred) "网络异常，恢复后将自动验证授权" else "组件授权未完成，编辑和推送暂不可用",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onErrorContainer,
                 modifier = Modifier.weight(1f),
             )
-            TextButton(onClick = onResume) { Text("继续授权") }
+            TextButton(onClick = onResume) { Text(if (deferred) "重试" else "继续授权") }
         }
     }
 }

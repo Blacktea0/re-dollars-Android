@@ -42,7 +42,6 @@ fun DisplaySettingsSheet(
         Column(
             Modifier
                 .fillMaxWidth()
-                // Taller than the screen on most phones: scroll inside the sheet.
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 8.dp)
                 .padding(bottom = 24.dp),
@@ -93,6 +92,31 @@ fun DisplaySettingsSheet(
                 selected = prefs.bubuScale,
                 onSelect = { v -> onChange { it.copy(bubuScale = v) } },
             )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ListenSettingsSheet(
+    prefs: DisplayPrefs,
+    onChange: ((DisplayPrefs) -> DisplayPrefs) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    StableModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 8.dp)
+                .padding(bottom = 24.dp),
+        ) {
+            Text(
+                text = "一起听设置",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+            )
             SwitchRow(
                 title = "YouTube 播放（只放声音）",
                 caption = "打开后，一起听里的 YouTube 曲目用官方播放器放声音并对时，App 内不显示视频画面。关闭时 YouTube 曲目不出声，仍可打开 YouTube 链接。默认关闭。",
@@ -108,7 +132,7 @@ fun DisplaySettingsSheet(
             )
             SwitchRow(
                 title = "显示一起听顶栏",
-                caption = "关闭后隐藏聊天标题栏下方的一起听迷你条，可在本页重新打开。隐藏后网易云/上传和 YouTube 都继续出声。默认显示。",
+                caption = "关闭后隐藏聊天标题栏下方的迷你条，不会停止收听。仍可从主菜单进入一起听。",
                 checked = prefs.showListenMiniBar,
                 onChecked = { v -> onChange { it.copy(showListenMiniBar = v) } },
             )
@@ -130,7 +154,7 @@ private fun YoutubeLoginRow() {
         Text(
             text = (if (loggedIn) "状态：已有 YouTube 登录 Cookie。" else "状态：未登录。") +
                 "播放器报错 150（机器人验证）时可以试试登录。使用 Google 官方登录页，App 不读取、保存或上传账号密码和 Cookie；" +
-                "若 Google 拦截内嵌浏览器登录，该功能无法使用。",
+                "若 Google 拦截内嵌浏览器登录，该功能无法使用。本APP不承担账号相关潜在风险。",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(top = 2.dp),

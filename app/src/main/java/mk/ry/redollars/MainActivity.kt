@@ -8,7 +8,6 @@ import android.os.Bundle
 import android.widget.Toast
 import android.os.SystemClock
 import dagger.hilt.android.AndroidEntryPoint
-import android.webkit.WebView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -16,8 +15,6 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.core.content.ContextCompat
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.first
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
@@ -35,7 +32,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.platform.LocalContext
@@ -55,12 +51,7 @@ import mk.ry.redollars.ui.render.LocalAudioPlayer
 import mk.ry.redollars.ui.render.LocalImageViewer
 import mk.ry.redollars.ui.theme.RedollarsTheme
 
-// Upper bound on how long the splash may cover the cold-start load. Generous enough to
-// let a returning user's hidden auto-login WebView spin up under the splash on slow starts.
 private const val SPLASH_MAX_HOLD_MS = 2500L
-// After the hidden auto-login WebView is inserted, how long its one-time surface-recreation
-// flash takes to pass — kept under the splash so it's never visible over the chat.
-private const val WEBVIEW_FLASH_SETTLE_MS = 500L
 
 @AndroidEntryPoint
 class MainActivity : ComponentActivity() {
@@ -124,7 +115,6 @@ private fun RedollarsApp(
             val vm: ChatViewModel = hiltViewModel()
             LaunchedEffect(Unit) { vm.start() }
 
-            var webView by remember { mutableStateOf<WebView?>(null) }
             var lightboxUrl by remember { mutableStateOf<String?>(null) }
             var pendingDownloadUrl by remember { mutableStateOf<String?>(null) }
             val context = LocalContext.current
@@ -140,30 +130,7 @@ private fun RedollarsApp(
                 pendingDownloadUrl = null
             }
 
-            // A returning user (logged in on a previous launch) is auto-logged-in silently:
-            // the login WebView is mounted hidden right away and re-derives the session in
-            // the background from saved cookies — no login page, no tap. A first-time user
-            // has no prior session, so nothing heavy is created until they open login/post.
-            val autoLogin = remember { vm.hadPriorSession }
-
-            // Inserting the Bangumi WebView forces a one-time window surface recreation that
-            // briefly blanks the window white. So it is created only when actually needed —
-            // silent auto-login here, or login / first-post on demand — and, for auto-login,
-            // *under the splash* (see the hold below) so that flash is hidden. Once created
-            // it stays mounted for the session so the flash never recurs.
-            var mountWebView by remember { mutableStateOf(autoLogin) }
-
-            // Hold the branded splash over the whole cold-start jank, then lift it straight
-            // onto real content: the system-drawn splash stays smooth while our main thread
-            // is busy, so releasing only once content is ready avoids exposing a blank
-            // window. For auto-login, also wait for the hidden WebView's surface flash to
-            // pass under the splash. Hard-capped in onCreate so a stall can't trap the user.
             LaunchedEffect(Unit) {
-                vm.messages.first { it.isNotEmpty() }
-                if (autoLogin) {
-                    snapshotFlow { webView != null }.first { it }
-                    delay(WEBVIEW_FLASH_SETTLE_MS)
-                }
                 withFrameNanos { }
                 onContentDrawn()
             }
@@ -171,21 +138,6 @@ private fun RedollarsApp(
             LifecycleStartEffect(Unit) {
                 vm.setForeground(true)
                 onStopOrDispose { vm.setForeground(false) }
-            }
-
-            // The VM requests the rymk-auth flow after login when no valid backend token
-            // is stored; drive it in the (now visible) login WebView.
-            // Also re-run when webView becomes available so rotation/recreation doesn't drop it.
-            LaunchedEffect(vm.oauthRequestUrl, webView) {
-                val url = vm.oauthRequestUrl ?: return@LaunchedEffect
-                val wv = webView ?: return@LaunchedEffect
-                wv.loadUrl(url)
-            }
-            LaunchedEffect(vm.webViewReloadUrl, webView) {
-                val url = vm.webViewReloadUrl ?: return@LaunchedEffect
-                val wv = webView ?: return@LaunchedEffect
-                wv.loadUrl(url)
-                vm.onWebViewReloaded()
             }
 
             CompositionLocalProvider(
@@ -198,43 +150,31 @@ private fun RedollarsApp(
                         ChatScreen(
                             vm = vm,
                             onSend = { text ->
-                                val info = vm.session
-                                val wv = webView
-                                when {
-                                    vm.editing != null -> vm.submitEdit(text)
-                                    info == null -> vm.noteSend("Log in first")
-                                    wv == null -> {
-                                        mountWebView = true   // not preloaded yet; kick it off
-                                        vm.noteSend("One sec — getting ready, try again")
-                                    }
-                                    else -> {
-                                        val (body, pid) = vm.beginSendWithId(text)
-                                        wv.evaluateJavascript(buildPostJs(body, pid), null)
-                                    }
-                                }
+                                if (vm.editing != null) vm.submitEdit(text) else vm.send(text)
                             },
                             onOpenLogin = { vm.showLogin = true },
                         )
                     }
 
-                    // Persistent Bangumi WebView: full-screen while logging in, kept alive
-                    // (1dp) afterwards so posts run same-origin from the real session.
-                    // Mounted lazily (after first frame, or immediately if login opens) so
-                    // its Chromium init stays off the cold-start critical path.
-                    if (mountWebView || vm.showLogin) {
-                        mk.ry.redollars.ui.BangumiWebView(
-                            visible = vm.showLogin,
-                            onCreated = { webView = it; mountWebView = true },
-                            onResult = vm::onLoggedIn,
-                            onLog = vm::externalLog,
-                            onPostResult = vm::onWebPostResult,
-                            onAuthToken = vm::onAuthToken,
-                            onIgnoreList = vm::onIgnoreUsers,
-                            modifier = Modifier.align(Alignment.TopStart),
+                    if (vm.showLogin && !vm.loginError) {
+                        androidx.compose.runtime.key(vm.loginAttempt) {
+                            mk.ry.redollars.ui.BangumiWebView(
+                                oauthUrl = vm.oauthRequestUrl,
+                                onFailure = { vm.loginError = true },
+                                onResult = vm::onLoggedIn,
+                                onLog = vm::externalLog,
+                                onAuthToken = vm::onAuthToken,
+                                onIgnoreList = vm::onIgnoreUsers,
+                            )
+                        }
+                    }
+                    if (vm.showLogin && vm.loginError) {
+                        androidx.compose.material3.Text(
+                            "登录页加载失败，请检查网络或系统 WebView。\n点左上角重试，或点右上角返回聊天。",
+                            modifier = Modifier.align(Alignment.Center).padding(24.dp),
                         )
                     }
-
-                    if (vm.showLogin) {
+                    if (vm.showLogin && !vm.loginError) {
                         mk.ry.redollars.ui.LoginAuthHintCard(
                             hint = mk.ry.redollars.auth.LoginAuthPolicy.overlayHint(
                                 loggedIn = vm.session != null,
@@ -248,14 +188,14 @@ private fun RedollarsApp(
                                 .padding(start = 60.dp, end = 60.dp, top = 6.dp),
                         )
                     }
-                    var confirmCloseLogin by remember { mutableStateOf(false) }
-                    if (confirmCloseLogin) {
+                    var confirmCloseLogin by remember(vm.showLogin) { mutableStateOf(false) }
+                    if (confirmCloseLogin && vm.showLogin) {
                         androidx.compose.material3.AlertDialog(
                             onDismissRequest = { confirmCloseLogin = false },
                             title = { androidx.compose.material3.Text("组件授权还没完成") },
                             text = {
                                 androidx.compose.material3.Text(
-                                    "现在关闭的话，暂时无法发言、编辑和接收推送。" +
+                                    "现在关闭的话，暂时无法编辑和接收推送。" +
                                         "之后可以在主界面顶部点「继续授权」完成。确定关闭吗？",
                                 )
                             },
@@ -328,34 +268,4 @@ private fun RedollarsApp(
             }
         }
     }
-}
-
-/**
- * Same-origin `/dollars?ajax=1` POST run inside the WebView. Matches a real captured
- * request: body is just `message=…` (no formhash — the endpoint authenticates via the
- * chii_auth / chii_sec_id cookies), with X-Requested-With; the browser adds cookies,
- * Origin, Referer and sec-fetch-* automatically.
- */
-private fun buildPostJs(text: String, pendingId: Long? = null): String {
-    val msg = org.json.JSONObject.quote(text)
-    val pidField = if (pendingId != null) ", pendingId: $pendingId" else ""
-    return """
-        (function(){
-          try {
-            fetch('/dollars?ajax=1', {
-              method: 'POST',
-              credentials: 'same-origin',
-              headers: {
-                'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
-                'X-Requested-With': 'XMLHttpRequest'
-              },
-              body: 'message=' + encodeURIComponent($msg)
-            })
-            .then(function(r){ return r.text().then(function(t){
-              AndroidPost.deliver(JSON.stringify({ ok: r.ok, status: r.status, url: r.url, len: t.length, head: t.slice(0, 160)$pidField }));
-            }); })
-            .catch(function(e){ AndroidPost.deliver(JSON.stringify({ ok: false, status: -1, err: String(e)$pidField })); });
-          } catch (e) { AndroidPost.deliver(JSON.stringify({ ok: false, status: -2, err: String(e)$pidField })); }
-        })();
-    """.trimIndent()
 }

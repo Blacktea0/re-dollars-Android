@@ -52,7 +52,7 @@ object Config {
 
     /** Tracks the app version so the backend can tell clients apart in its logs. */
     val USER_AGENT: String
-        get() = "Mozilla/5.0 (Linux; Android) ReDollarsAndroid/${BuildConfig.VERSION_NAME}"
+        get() = "Mozilla/5.0 (Linux; Android) ReDollarsAndroid/${BuildConfig.VERSION_NAME.replace("-测试版", "")}"
 
     /** BMO assets live on the Bangumi site itself; bgm.tv sits behind Cloudflare,
      *  which rejects non-browser user agents — fetch them with a desktop browser UA

@@ -67,7 +67,7 @@ class ListenYoutubeController @Inject constructor(
     init {
         // Experimental YouTube sign-in: reload the player after sign-in / sign-out
         // so it picks up (or drops) the shared WebView cookies.
-        ListenYoutubeAuth.refresh()
+        // CookieManager initializes WebView. Refresh only on playback or in settings.
         ListenYoutubeAuth.addListener { main.post { reloadForAuthChange() } }
     }
 

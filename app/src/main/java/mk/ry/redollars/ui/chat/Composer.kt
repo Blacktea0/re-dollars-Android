@@ -214,7 +214,8 @@ fun ChatComposer(
     val showPanel = composerPanelVisible(showSmilies, imeVisible)
     val density = LocalDensity.current
     val windowHeightPx = LocalWindowInfo.current.containerSize.height
-    val imeHeightPx = WindowInsets.ime.getBottom(density)
+    // Only panel sizing needs the animated inset. imePadding handles normal layout.
+    val imeHeightPx = if (showPanel) WindowInsets.ime.getBottom(density) else 0
     val preferredPanelPx = with(density) { ComposerPreferredPanelDp.roundToPx() }
     val reservedChromePx = with(density) { ComposerReservedChromeDp.roundToPx() }
     val panelHeightPx = composerPanelHeightPx(

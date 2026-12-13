@@ -150,7 +150,7 @@ class RestApi(private val client: OkHttpClient) {
                             parsed == null -> AuthMeResult.Error
                             parsed.status == false -> AuthMeResult.Invalid
                             parsed.user != null -> AuthMeResult.Valid(parsed.user)
-                            else -> AuthMeResult.Invalid
+                            else -> AuthMeResult.Error
                         }
                     }
                 }

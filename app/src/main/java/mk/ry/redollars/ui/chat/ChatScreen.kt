@@ -19,7 +19,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -101,6 +100,7 @@ fun ChatScreen(
     var showSearch by rememberSaveable { mutableStateOf(false) }
     var showGallery by rememberSaveable { mutableStateOf(false) }
     var showBlockManager by rememberSaveable { mutableStateOf(false) }
+    var showListenSettings by rememberSaveable { mutableStateOf(false) }
     var showDisplaySettings by rememberSaveable { mutableStateOf(false) }
     var showListen by rememberSaveable { mutableStateOf(false) }
     val displayPrefs by vm.displayPrefs.collectAsState()
@@ -128,6 +128,7 @@ fun ChatScreen(
                     onGallery = { showGallery = true },
                     onListen = { showListen = true },
                     onBlockManager = { showBlockManager = true },
+                    onListenSettings = { showListenSettings = true },
                     onDisplaySettings = { showDisplaySettings = true },
                     onNotifications = { showNotifications = true },
                     backendAuthExpired = vm.backendAuthExpired,
@@ -143,7 +144,7 @@ fun ChatScreen(
                         loginVisible = vm.showLogin,
                     )
                 ) {
-                    mk.ry.redollars.ui.AuthResumeBanner(onResume = vm::resumeAuth)
+                    mk.ry.redollars.ui.AuthResumeBanner(onResume = vm::resumeAuth, deferred = vm.authDeferred)
                 }
                 if (displayPrefs.showListenMiniBar &&
                     (listenState.current != null || listenState.listeners.count > 0)
@@ -283,13 +284,20 @@ fun ChatScreen(
             onQueueUpload = vm::queueListenUpload,
             onRemove = vm::removeListenTrack,
             onSchedule = vm::scheduleListenTrack,
-            onLoadHistory = { vm.loadListenHistory() },
+            onLoadHistory = vm::loadListenHistory,
             onDismissError = vm::dismissListenMessage,
             onDismiss = { showListen = false },
             youtubeEnabled = displayPrefs.youtubeVideoPlayback,
         )
     }
 
+    if (showListenSettings) {
+        ListenSettingsSheet(
+            prefs = displayPrefs,
+            onChange = vm::updateDisplayPrefs,
+            onDismiss = { showListenSettings = false },
+        )
+    }
     if (showDisplaySettings) {
         DisplaySettingsSheet(
             prefs = displayPrefs,
@@ -350,6 +358,7 @@ private fun ChatTopBar(
     onGallery: () -> Unit,
     onListen: () -> Unit,
     onBlockManager: () -> Unit,
+    onListenSettings: () -> Unit,
     onDisplaySettings: () -> Unit,
     onNotifications: () -> Unit,
     backendAuthExpired: Boolean,
@@ -427,6 +436,13 @@ private fun ChatTopBar(
                         },
                     )
                     DropdownMenuItem(
+                        text = { Text("一起听设置") },
+                        onClick = {
+                            showMenu = false
+                            onListenSettings()
+                        },
+                    )
+                    DropdownMenuItem(
                         text = { Text(if (debugOn) "隐藏调试信息" else "调试信息") },
                         onClick = {
                             showMenu = false
@@ -487,14 +503,9 @@ private fun MessageList(
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
 
-    // "At bottom" = the last item is the last visible one (or the list is empty).
-    val atBottom by remember {
-        derivedStateOf {
-            val info = listState.layoutInfo
-            val last = info.visibleItemsInfo.lastOrNull()
-            last == null || last.index >= info.totalItemsCount - 1
-        }
-    }
+    // Index zero is the live edge. Resizing the viewport now preserves the bottom
+    // without forcing a second layout/scroll on every IME animation frame.
+    val atBottom by remember { derivedStateOf { !listState.canScrollBackward } }
 
     // Whether new messages should keep pinning the list to the bottom. We can't read
     // `atBottom` when a message arrives: by then the LazyColumn has already re-laid-out
@@ -523,12 +534,11 @@ private fun MessageList(
         val lastId = messages.lastOrNull()?.id ?: return@LaunchedEffect
         when {
             !initialized -> {
-                if (jumpToId == null) listState.scrollToItem(messages.size - 1)
                 initialized = true
             }
             lastId > prevLastId -> {
                 if (jumpToId != null) Unit
-                else if (stickToBottom || wasBrowsing && !browsingHistory) listState.animateScrollToItem(messages.size - 1)
+                else if (stickToBottom || wasBrowsing && !browsingHistory) listState.animateScrollToItem(0)
                 else newCount += messages.count { it.id > prevLastId }
             }
         }
@@ -539,8 +549,7 @@ private fun MessageList(
     // Reaching the bottom (manually or via the pill) clears the unread badge.
     LaunchedEffect(atBottom) { if (atBottom) newCount = 0 }
 
-    // Jump to a notification's message when it's in the loaded window (the spinner
-    // header shifts list indices by one while visible).
+    // Jump to a notification's message when it's in the loaded window. The spinner follows every message.
     LaunchedEffect(jumpToId, messages) {
         val target = jumpToId ?: return@LaunchedEffect
         val index = messages.indexOfFirst { it.id == target }
@@ -548,7 +557,7 @@ private fun MessageList(
         val newestLoaded = messages.lastOrNull()?.id ?: Long.MIN_VALUE
         when {
             index >= 0 -> {
-                listState.animateScrollToItem(index + if (loadingOlder) 1 else 0)
+                listState.animateScrollToItem(chatListIndex(messages.size, index))
                 onJumpHandled()
             }
             // Older than the loaded window: page back and re-run when messages change.
@@ -569,25 +578,13 @@ private fun MessageList(
 
     // Nearing the top pages in older history (VM guards re-entrancy/exhaustion).
     LaunchedEffect(listState) {
-        snapshotFlow { initialized && listState.firstVisibleItemIndex <= 3 }
+        snapshotFlow {
+            val layout = listState.layoutInfo
+            val oldest = layout.visibleItemsInfo.lastOrNull()?.index
+            initialized && oldest != null && layout.totalItemsCount - 1 - oldest <= 3
+        }
             .filter { it }
             .collect { onLoadOlder() }
-    }
-
-    // Keep the newest message visible while the viewport shrinks (IME opening, reply
-    // strip appearing…): each shrink re-pins the bottom. Gate on the stickToBottom
-    // latch, not atBottom — a large shrink step can push the last item fully off
-    // screen for a frame, which breaks atBottom and used to stall the re-pin midway
-    // through the IME animation, leaving the newest messages behind the keyboard.
-    LaunchedEffect(listState) {
-        var lastHeight = 0
-        snapshotFlow { listState.layoutInfo.viewportSize.height }.collect { height ->
-            if (height in 1 until lastHeight && stickToBottom) {
-                val total = listState.layoutInfo.totalItemsCount
-                if (total > 0) listState.scrollToItem(total - 1)
-            }
-            lastHeight = height
-        }
     }
 
     var reset by remember { mutableIntStateOf(0) }
@@ -601,40 +598,45 @@ private fun MessageList(
     }) {
         LazyColumn(
             state = listState,
+            reverseLayout = true,
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(vertical = 6.dp),
         ) {
+            items(messages.size, key = { messages[chatListIndex(messages.size, it)].id }) { index ->
+                val i = chatListIndex(messages.size, index)
+                val m = messages[i]
+                val prev = messages.getOrNull(i - 1)
+                val next = messages.getOrNull(i + 1)
+                Column {
+                    if (prev == null || !sameDay(prev.timestamp, m.timestamp)) {
+                        DayDivider(m.timestamp)
+                    }
+                    CompositionLocalProvider(LocalSpoilerReset provides reset) {
+                        MessageRow(
+                            m = m,
+                            isOwn = ownUid != null && m.uid == ownUid,
+                            firstInGroup = !groupable(prev, m),
+                            lastInGroup = !groupable(m, next),
+                            ownUid = ownUid,
+                            canModify = canModify,
+                            online = m.uid in onlineUsers,
+                            prefs = displayPrefs,
+                            onShowProfile = onShowProfile,
+                            onMention = { onMention(m) },
+                            onReact = { emoji -> onReact(m.id, emoji) },
+                            onReply = { onReply(m) },
+                            onEdit = { onEdit(m) },
+                            onDelete = { onDelete(m.id) },
+                            onJumpTo = onJumpTo,
+                        )
+                    }
+                }
+            }
             if (loadingOlder) {
                 item(key = "history-spinner") {
                     Box(Modifier.fillMaxWidth().padding(8.dp), contentAlignment = Alignment.Center) {
                         CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
                     }
-                }
-            }
-            itemsIndexed(messages, key = { _, m -> m.id }) { i, m ->
-                val prev = messages.getOrNull(i - 1)
-                val next = messages.getOrNull(i + 1)
-                if (prev == null || !sameDay(prev.timestamp, m.timestamp)) {
-                    DayDivider(m.timestamp)
-                }
-                CompositionLocalProvider(LocalSpoilerReset provides reset) {
-                    MessageRow(
-                        m = m,
-                        isOwn = ownUid != null && m.uid == ownUid,
-                        firstInGroup = !groupable(prev, m),
-                        lastInGroup = !groupable(m, next),
-                        ownUid = ownUid,
-                        canModify = canModify,
-                        online = m.uid in onlineUsers,
-                        prefs = displayPrefs,
-                        onShowProfile = onShowProfile,
-                        onMention = { onMention(m) },
-                        onReact = { emoji -> onReact(m.id, emoji) },
-                        onReply = { onReply(m) },
-                        onEdit = { onEdit(m) },
-                        onDelete = { onDelete(m.id) },
-                        onJumpTo = onJumpTo,
-                    )
                 }
             }
         }
@@ -658,7 +660,7 @@ private fun MessageList(
             modifier = Modifier.align(Alignment.BottomEnd).padding(end = 16.dp, bottom = 12.dp),
         ) {
             ScrollToBottomButton(newCount) {
-                scope.launch { listState.animateScrollToItem((messages.size - 1).coerceAtLeast(0)) }
+                scope.launch { listState.animateScrollToItem(0) }
                 newCount = 0
             }
         }
@@ -736,3 +738,6 @@ private fun dayLabel(timestampSec: Long): String {
         else -> date.format(DAY_FMT)
     }
 }
+
+/** Symmetric mapping between chronological data and the bottom-anchored list. */
+internal fun chatListIndex(size: Int, index: Int): Int = size - 1 - index

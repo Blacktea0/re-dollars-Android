@@ -14,6 +14,9 @@ plugins {
 // build green until app/google-services.json exists.
 if (file("google-services.json").exists()) {
     apply(plugin = "com.google.gms.google-services")
+    if (!file("src/debug/google-services.json").exists()) {
+        tasks.matching { it.name == "processDebugGoogleServices" }.configureEach { enabled = false }
+    }
 }
 
 android {
@@ -24,8 +27,8 @@ android {
         applicationId = "mk.ry.redollars"
         minSdk = 26
         targetSdk = 36
-        versionCode = 28
-        versionName = "1.7.6"
+        versionCode = 29
+        versionName = "1.8.0"
     }
 
     signingConfigs {
@@ -45,6 +48,11 @@ android {
     }
 
     buildTypes {
+        debug {
+            applicationIdSuffix = ".debug"
+            versionNameSuffix = "-测试版-debug02"
+            signingConfig = signingConfigs.getByName("debug")
+        }
         release {
             isMinifyEnabled = false
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
