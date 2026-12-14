@@ -38,7 +38,7 @@ class RedollarsMessagingService : FirebaseMessagingService() {
 
     @Inject lateinit var repo: MessageRepository
     @Inject lateinit var http: OkHttpClient
-    @Inject @field:ApplicationScope lateinit var scope: CoroutineScope
+    @Inject @ApplicationScope lateinit var scope: CoroutineScope
 
     override fun onNewToken(token: String) {
         scope.launch { repo.registerPushToken(token) }
@@ -106,8 +106,9 @@ class RedollarsMessagingService : FirebaseMessagingService() {
             if (!res.isSuccessful) return@runCatching null
             val clen = res.header("Content-Length")?.toLongOrNull()
             if (clen != null && clen > 2 * 1024 * 1024) return@runCatching null
-            val bytes = res.body?.bytes() ?: return@runCatching null
-            if (bytes.size > 2 * 1024 * 1024) return@runCatching null
+            val source = res.body.source()
+            if (source.request(2L * 1024 * 1024 + 1)) return@runCatching null
+            val bytes = source.readByteArray()
             BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.let(::circleCrop)
         }
     }.getOrNull()
@@ -127,7 +128,7 @@ class RedollarsMessagingService : FirebaseMessagingService() {
         return output
     }
 
-    private fun stripBBCode(content: String): String = content
+    private fun stripBBCode(content: String): String = mk.ry.redollars.renderSpoilers(content)
         .replace(Regex("\\[img\\][\\s\\S]*?\\[/img\\]", RegexOption.IGNORE_CASE), "[图片]")
         .replace(Regex("\\[quote(?:=\\d+)?\\][\\s\\S]*?\\[/quote\\]", RegexOption.IGNORE_CASE), "")
         .replace(Regex("\\[/?[a-zA-Z][^\\]]*\\]"), "")

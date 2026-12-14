@@ -32,6 +32,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
@@ -65,9 +68,11 @@ fun Lightbox(
         properties = DialogProperties(usePlatformDefaultWidth = false),
     ) {
         val scope = rememberCoroutineScope()
-        var scale by remember { mutableFloatStateOf(1f) }
-        var offset by remember { mutableStateOf(Offset.Zero) }
-        val scaleAnim = remember { Animatable(1f) }
+        var scale by remember(url) { mutableFloatStateOf(1f) }
+        var offset by remember(url) { mutableStateOf(Offset.Zero) }
+        val scaleAnim = remember(url) { Animatable(1f) }
+        var viewport by remember { mutableStateOf(IntSize.Zero) }
+        var imageSize by remember(url) { mutableStateOf(Size.Zero) }
         var chromeVisible by remember { mutableStateOf(true) }
         var hideJob by remember { mutableStateOf<Job?>(null) }
 
@@ -111,7 +116,7 @@ fun Lightbox(
             Modifier
                 .fillMaxSize()
                 .background(Color.Black.copy(alpha = 0.97f))
-                .pointerInput(Unit) {
+                .pointerInput(url) {
                     detectTapGestures(
                         onTap = {
                             if (scale > 1.05f) {
@@ -131,22 +136,21 @@ fun Lightbox(
                         onDoubleTap = {
                             showChrome()
                             if (scale > 1.05f) reset() else {
+                                offset = Offset.Zero
                                 scale = 2.5f
                                 scope.launch { scaleAnim.snapTo(2.5f) }
                             }
                         },
                     )
                 }
-                .pointerInput(Unit) {
+                .pointerInput(url) {
                     detectTransformGestures { _, pan, zoom, _ ->
                         showChrome()
                         val tempMin = 0.55f
                         val maxScale = 5f
                         val next = (scale * zoom).coerceIn(tempMin, maxScale)
                         scale = next
-                        // follow finger a bit when shrinking
-                        offset = if (scale > 1f) offset + pan else pan * 0.35f
-                        scope.launch { scaleAnim.snapTo(next) }
+                        offset = limitPan(offset + pan, next, viewport, imageSize)
                     }
                 },
             contentAlignment = Alignment.Center,
@@ -155,8 +159,15 @@ fun Lightbox(
                 model = url,
                 contentDescription = "预览图片",
                 contentScale = ContentScale.Fit,
+                onSuccess = { imageSize = it.painter.intrinsicSize },
                 modifier = Modifier
                     .fillMaxSize()
+                    .onSizeChanged { size ->
+                        if (viewport != size) {
+                            viewport = size
+                            reset()
+                        }
+                    }
                     .graphicsLayer(
                         scaleX = scaleAnim.value,
                         scaleY = scaleAnim.value,

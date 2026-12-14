@@ -19,7 +19,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -43,6 +42,13 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
+import androidx.compose.ui.input.pointer.pointerInput
+import mk.ry.redollars.ui.render.LocalSpoilerReset
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
@@ -65,6 +71,10 @@ import mk.ry.redollars.ChatViewModel
 import mk.ry.redollars.data.DisplayPrefs
 import mk.ry.redollars.net.MessageDto
 import mk.ry.redollars.net.WsUser
+import mk.ry.redollars.listen.ListenYoutubePolicy
+import mk.ry.redollars.ui.listen.ListenMiniBar
+import mk.ry.redollars.ui.listen.ListenSheet
+import mk.ry.redollars.ui.listen.ListenYoutubeAudioHost
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -90,28 +100,79 @@ fun ChatScreen(
     var showSearch by rememberSaveable { mutableStateOf(false) }
     var showGallery by rememberSaveable { mutableStateOf(false) }
     var showBlockManager by rememberSaveable { mutableStateOf(false) }
+    var showListenSettings by rememberSaveable { mutableStateOf(false) }
     var showDisplaySettings by rememberSaveable { mutableStateOf(false) }
+    var showListen by rememberSaveable { mutableStateOf(false) }
     val displayPrefs by vm.displayPrefs.collectAsState()
+    val listenState by vm.listenState.collectAsState()
+    LaunchedEffect(showListen) {
+        vm.setListenSheetOpen(showListen)
+    }
 
     Scaffold(
         topBar = {
-            ChatTopBar(
-                connected = connected,
-                onlineCount = onlineCount,
-                notificationCount = notifications.size,
-                debugOn = showDebug,
-                onToggleDebug = { showDebug = !showDebug },
-                onSearch = { showSearch = true },
-                onGallery = { showGallery = true },
-                onBlockManager = { showBlockManager = true },
-                onDisplaySettings = { showDisplaySettings = true },
-                onNotifications = { showNotifications = true },
-                backendAuthExpired = vm.backendAuthExpired,
-                onReconnect = vm::reconnect,
-                // Logged in: open the account sheet (status + logout). Logged out: the
-                // login WebView, as before.
-                onAccount = { if (vm.session != null) vm.showAccount = true else onOpenLogin() },
-            )
+            // The listen-together mini bar lives in the top bar so it stays put
+            // when the IME, attach menu, or smiley panel changes the bottom bar
+            // height. Putting it in bottomBar with ChatComposer made the bar
+            // taller than the screen (mini bar + composer + 240.dp panel +
+            // imePadding) and Scaffold's content padding then measured with
+            // negative maxHeight.
+            Column(Modifier.fillMaxWidth()) {
+                ChatTopBar(
+                    connected = connected,
+                    onlineCount = onlineCount,
+                    notificationCount = notifications.size,
+                    debugOn = showDebug,
+                    onToggleDebug = { showDebug = !showDebug },
+                    onSearch = { showSearch = true },
+                    onGallery = { showGallery = true },
+                    onListen = { showListen = true },
+                    onBlockManager = { showBlockManager = true },
+                    onListenSettings = { showListenSettings = true },
+                    onDisplaySettings = { showDisplaySettings = true },
+                    onNotifications = { showNotifications = true },
+                    backendAuthExpired = vm.backendAuthExpired,
+                    onReconnect = vm::reconnect,
+                    // Logged in: open the account sheet (status + logout). Logged out: the
+                    // login WebView, as before.
+                    onAccount = { if (vm.session != null) vm.showAccount = true else onOpenLogin() },
+                )
+                if (mk.ry.redollars.auth.LoginAuthPolicy.showResumeBanner(
+                        loggedIn = vm.session != null,
+                        authReady = vm.authReady,
+                        stage = vm.authStage,
+                        loginVisible = vm.showLogin,
+                    )
+                ) {
+                    mk.ry.redollars.ui.AuthResumeBanner(onResume = vm::resumeAuth, deferred = vm.authDeferred)
+                }
+                if (displayPrefs.showListenMiniBar &&
+                    (listenState.current != null || listenState.listeners.count > 0)
+                ) {
+                    ListenMiniBar(
+                        state = listenState,
+                        onToggleListening = vm::toggleListening,
+                        onOpen = { showListen = true },
+                        onHide = { vm.updateDisplayPrefs { it.copy(showListenMiniBar = false) } },
+                    )
+                }
+                // Audio-only YouTube: the official player lives in an invisible
+                // 1 dp sliver in the top bar, so it keeps playing while the bar is
+                // hidden and while the listen sheet opens and closes. No picture.
+                val youtubeVideoId = listenState.current?.let { ListenYoutubePolicy.videoId(it) }
+                val showYoutubeHost = ListenYoutubePolicy.shouldCreatePlayer(
+                    settingEnabled = displayPrefs.youtubeVideoPlayback,
+                    listening = listenState.listening,
+                    isYoutube = listenState.youtubeCurrent,
+                    videoId = youtubeVideoId,
+                )
+                if (showYoutubeHost) {
+                    ListenYoutubeAudioHost(
+                        controller = vm.youtubePlayer,
+                        allowedToCreate = true,
+                    )
+                }
+            }
         },
         bottomBar = {
             ChatComposer(
@@ -149,8 +210,19 @@ fun ChatScreen(
             AnimatedVisibility(visible = showDebug) {
                 DebugPanel(vm.logs, connected, onlineCount, vm.session)
             }
+            if (vm.failedSendCount > 0) {
+                androidx.compose.material3.TextButton(onClick = vm::restoreFailedSend) {
+                    Text("恢复未发送的消息（${vm.failedSendCount}）")
+                }
+            }
+            if (vm.browsingHistory) {
+                androidx.compose.material3.TextButton(onClick = vm::returnToLive) {
+                    Text("正在查看历史消息 · 返回最新")
+                }
+            }
             MessageList(
                 messages = messages,
+                browsingHistory = vm.browsingHistory,
                 ownUid = vm.session?.uid,
                 canModify = vm.authReady,
                 onlineUsers = onlineUsers,
@@ -159,7 +231,7 @@ fun ChatScreen(
                 onMention = { vm.mentionUser(it.uid, it.nickname) },
                 loadingOlder = vm.loadingOlder,
                 onLoadOlder = vm::loadOlder,
-                onSyncNewer = vm::syncNewer,
+                onSyncNewer = { if (vm.browsingHistory) vm.pendingJumpId?.let(vm::jumpToMessage) else vm.syncNewer() },
                 onJumpToMessage = vm::jumpToMessage,
                 onReact = vm::toggleReaction,
                 onReply = vm::startReply,
@@ -202,6 +274,30 @@ fun ChatScreen(
         )
     }
 
+    if (showListen) {
+        ListenSheet(
+            state = listenState,
+            loggedIn = vm.session != null && vm.authReady,
+            onToggleListening = vm::toggleListening,
+            onSkip = vm::skipListenTrack,
+            onQueueInput = vm::queueListenInputAwait,
+            onQueueUpload = vm::queueListenUpload,
+            onRemove = vm::removeListenTrack,
+            onSchedule = vm::scheduleListenTrack,
+            onLoadHistory = vm::loadListenHistory,
+            onDismissError = vm::dismissListenMessage,
+            onDismiss = { showListen = false },
+            youtubeEnabled = displayPrefs.youtubeVideoPlayback,
+        )
+    }
+
+    if (showListenSettings) {
+        ListenSettingsSheet(
+            prefs = displayPrefs,
+            onChange = vm::updateDisplayPrefs,
+            onDismiss = { showListenSettings = false },
+        )
+    }
     if (showDisplaySettings) {
         DisplaySettingsSheet(
             prefs = displayPrefs,
@@ -260,7 +356,9 @@ private fun ChatTopBar(
     onToggleDebug: () -> Unit,
     onSearch: () -> Unit,
     onGallery: () -> Unit,
+    onListen: () -> Unit,
     onBlockManager: () -> Unit,
+    onListenSettings: () -> Unit,
     onDisplaySettings: () -> Unit,
     onNotifications: () -> Unit,
     backendAuthExpired: Boolean,
@@ -317,6 +415,13 @@ private fun ChatTopBar(
                         },
                     )
                     DropdownMenuItem(
+                        text = { Text("一起听") },
+                        onClick = {
+                            showMenu = false
+                            onListen()
+                        },
+                    )
+                    DropdownMenuItem(
                         text = { Text("屏蔽管理") },
                         onClick = {
                             showMenu = false
@@ -328,6 +433,13 @@ private fun ChatTopBar(
                         onClick = {
                             showMenu = false
                             onDisplaySettings()
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("一起听设置") },
+                        onClick = {
+                            showMenu = false
+                            onListenSettings()
                         },
                     )
                     DropdownMenuItem(
@@ -375,8 +487,9 @@ private fun MessageList(
     onMention: (MessageDto) -> Unit,
     loadingOlder: Boolean,
     onLoadOlder: () -> Unit,
-    onSyncNewer: () -> Unit = {},
-    onJumpToMessage: (Long) -> Unit = {},
+    browsingHistory: Boolean,
+    onSyncNewer: () -> Unit,
+    onJumpToMessage: (Long) -> Unit,
     onReact: (Long, String) -> Unit,
     onReply: (MessageDto) -> Unit,
     onEdit: (MessageDto) -> Unit,
@@ -390,14 +503,9 @@ private fun MessageList(
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
 
-    // "At bottom" = the last item is the last visible one (or the list is empty).
-    val atBottom by remember {
-        derivedStateOf {
-            val info = listState.layoutInfo
-            val last = info.visibleItemsInfo.lastOrNull()
-            last == null || last.index >= info.totalItemsCount - 1
-        }
-    }
+    // Index zero is the live edge. Resizing the viewport now preserves the bottom
+    // without forcing a second layout/scroll on every IME animation frame.
+    val atBottom by remember { derivedStateOf { !listState.canScrollBackward } }
 
     // Whether new messages should keep pinning the list to the bottom. We can't read
     // `atBottom` when a message arrives: by then the LazyColumn has already re-laid-out
@@ -416,6 +524,7 @@ private fun MessageList(
     }
 
     var newCount by remember { mutableStateOf(0) }
+    var wasBrowsing by remember { mutableStateOf(false) }
     var prevLastId by remember { mutableStateOf(0L) }
     var initialized by remember { mutableStateOf(false) }
 
@@ -425,22 +534,22 @@ private fun MessageList(
         val lastId = messages.lastOrNull()?.id ?: return@LaunchedEffect
         when {
             !initialized -> {
-                listState.scrollToItem(messages.size - 1) // land at the bottom on first load
                 initialized = true
             }
             lastId > prevLastId -> {
-                if (stickToBottom) listState.animateScrollToItem(messages.size - 1)
+                if (jumpToId != null) Unit
+                else if (stickToBottom || wasBrowsing && !browsingHistory) listState.animateScrollToItem(0)
                 else newCount += messages.count { it.id > prevLastId }
             }
         }
+        wasBrowsing = browsingHistory
         prevLastId = lastId
     }
 
     // Reaching the bottom (manually or via the pill) clears the unread badge.
     LaunchedEffect(atBottom) { if (atBottom) newCount = 0 }
 
-    // Jump to a notification's message when it's in the loaded window (the spinner
-    // header shifts list indices by one while visible).
+    // Jump to a notification's message when it's in the loaded window. The spinner follows every message.
     LaunchedEffect(jumpToId, messages) {
         val target = jumpToId ?: return@LaunchedEffect
         val index = messages.indexOfFirst { it.id == target }
@@ -448,7 +557,7 @@ private fun MessageList(
         val newestLoaded = messages.lastOrNull()?.id ?: Long.MIN_VALUE
         when {
             index >= 0 -> {
-                listState.animateScrollToItem(index + if (loadingOlder) 1 else 0)
+                listState.animateScrollToItem(chatListIndex(messages.size, index))
                 onJumpHandled()
             }
             // Older than the loaded window: page back and re-run when messages change.
@@ -469,63 +578,66 @@ private fun MessageList(
 
     // Nearing the top pages in older history (VM guards re-entrancy/exhaustion).
     LaunchedEffect(listState) {
-        snapshotFlow { initialized && listState.firstVisibleItemIndex <= 3 }
+        snapshotFlow {
+            val layout = listState.layoutInfo
+            val oldest = layout.visibleItemsInfo.lastOrNull()?.index
+            initialized && oldest != null && layout.totalItemsCount - 1 - oldest <= 3
+        }
             .filter { it }
             .collect { onLoadOlder() }
     }
 
-    // Keep the newest message visible while the viewport shrinks (IME opening, reply
-    // strip appearing…): each shrink re-pins the bottom. Gate on the stickToBottom
-    // latch, not atBottom — a large shrink step can push the last item fully off
-    // screen for a frame, which breaks atBottom and used to stall the re-pin midway
-    // through the IME animation, leaving the newest messages behind the keyboard.
-    LaunchedEffect(listState) {
-        var lastHeight = 0
-        snapshotFlow { listState.layoutInfo.viewportSize.height }.collect { height ->
-            if (height in 1 until lastHeight && stickToBottom) {
-                val total = listState.layoutInfo.totalItemsCount
-                if (total > 0) listState.scrollToItem(total - 1)
-            }
-            lastHeight = height
+    var reset by remember { mutableIntStateOf(0) }
+    Box(modifier.fillMaxSize().pointerInput(Unit) {
+        // Observe unclaimed taps only. Child click targets consume down, scrolling
+        // consumes movement. Don't consume anything in this observer.
+        awaitEachGesture {
+            awaitFirstDown(requireUnconsumed = true)
+            if (waitForUpOrCancellation() != null) reset++
         }
-    }
-
-    Box(modifier.fillMaxSize()) {
+    }) {
         LazyColumn(
             state = listState,
+            reverseLayout = true,
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(vertical = 6.dp),
         ) {
+            items(messages.size, key = { messages[chatListIndex(messages.size, it)].id }) { index ->
+                val i = chatListIndex(messages.size, index)
+                val m = messages[i]
+                val prev = messages.getOrNull(i - 1)
+                val next = messages.getOrNull(i + 1)
+                Column {
+                    if (prev == null || !sameDay(prev.timestamp, m.timestamp)) {
+                        DayDivider(m.timestamp)
+                    }
+                    CompositionLocalProvider(LocalSpoilerReset provides reset) {
+                        MessageRow(
+                            m = m,
+                            isOwn = ownUid != null && m.uid == ownUid,
+                            firstInGroup = !groupable(prev, m),
+                            lastInGroup = !groupable(m, next),
+                            ownUid = ownUid,
+                            canModify = canModify,
+                            online = m.uid in onlineUsers,
+                            prefs = displayPrefs,
+                            onShowProfile = onShowProfile,
+                            onMention = { onMention(m) },
+                            onReact = { emoji -> onReact(m.id, emoji) },
+                            onReply = { onReply(m) },
+                            onEdit = { onEdit(m) },
+                            onDelete = { onDelete(m.id) },
+                            onJumpTo = onJumpTo,
+                        )
+                    }
+                }
+            }
             if (loadingOlder) {
                 item(key = "history-spinner") {
                     Box(Modifier.fillMaxWidth().padding(8.dp), contentAlignment = Alignment.Center) {
                         CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
                     }
                 }
-            }
-            itemsIndexed(messages, key = { _, m -> m.id }) { i, m ->
-                val prev = messages.getOrNull(i - 1)
-                val next = messages.getOrNull(i + 1)
-                if (prev == null || !sameDay(prev.timestamp, m.timestamp)) {
-                    DayDivider(m.timestamp)
-                }
-                MessageRow(
-                    m = m,
-                    isOwn = ownUid != null && m.uid == ownUid,
-                    firstInGroup = !groupable(prev, m),
-                    lastInGroup = !groupable(m, next),
-                    ownUid = ownUid,
-                    canModify = canModify,
-                    online = m.uid in onlineUsers,
-                    prefs = displayPrefs,
-                    onShowProfile = onShowProfile,
-                    onMention = { onMention(m) },
-                    onReact = { emoji -> onReact(m.id, emoji) },
-                    onReply = { onReply(m) },
-                    onEdit = { onEdit(m) },
-                    onDelete = { onDelete(m.id) },
-                    onJumpTo = onJumpTo,
-                )
             }
         }
 
@@ -548,7 +660,7 @@ private fun MessageList(
             modifier = Modifier.align(Alignment.BottomEnd).padding(end = 16.dp, bottom = 12.dp),
         ) {
             ScrollToBottomButton(newCount) {
-                scope.launch { listState.animateScrollToItem((messages.size - 1).coerceAtLeast(0)) }
+                scope.launch { listState.animateScrollToItem(0) }
                 newCount = 0
             }
         }
@@ -626,3 +738,6 @@ private fun dayLabel(timestampSec: Long): String {
         else -> date.format(DAY_FMT)
     }
 }
+
+/** Symmetric mapping between chronological data and the bottom-anchored list. */
+internal fun chatListIndex(size: Int, index: Int): Int = size - 1 - index

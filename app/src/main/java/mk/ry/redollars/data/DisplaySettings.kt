@@ -29,6 +29,17 @@ data class DisplayPrefs(
     val showQuickReactions: Boolean = true,
     /** Side length multiplier for the musume/blake dynamic emojis. */
     val bubuScale: BubuScale = BubuScale.SMALL,
+    /** Official YouTube IFrame as the sound source in listen-together (audio only,
+     *  no picture). Default off: no autoplay without opt-in. */
+    val youtubeVideoPlayback: Boolean = false,
+    /** Listen-together mini bar under the chat title bar. Default shown. */
+    val showListenMiniBar: Boolean = true,
+    /**
+     * Listen-together B站 source: true = resolve the audio stream on the phone and
+     * fetch it from the B站 CDN first (falls back to the server cache on any error);
+     * false (default) = server cache only, the path every release so far used.
+     */
+    val bilibiliDirect: Boolean = false,
 )
 
 @Singleton
@@ -49,6 +60,9 @@ class DisplaySettings @Inject constructor(@ApplicationContext context: Context) 
             .putBoolean(KEY_AUTO_MEDIA, next.autoLoadMediaPreviews)
             .putBoolean(KEY_QUICK_REACTIONS, next.showQuickReactions)
             .putString(KEY_BUBU_SCALE, next.bubuScale.name)
+            .putBoolean(KEY_YOUTUBE_VIDEO, next.youtubeVideoPlayback)
+            .putBoolean(KEY_SHOW_LISTEN_BAR, next.showListenMiniBar)
+            .putBoolean(KEY_BILIBILI_DIRECT, next.bilibiliDirect)
             .apply()
     }
 
@@ -62,6 +76,9 @@ class DisplaySettings @Inject constructor(@ApplicationContext context: Context) 
         bubuScale = store.getString(KEY_BUBU_SCALE, null)
             ?.let { runCatching { BubuScale.valueOf(it) }.getOrNull() }
             ?: BubuScale.SMALL,
+        youtubeVideoPlayback = store.getBoolean(KEY_YOUTUBE_VIDEO, false),
+        showListenMiniBar = store.getBoolean(KEY_SHOW_LISTEN_BAR, true),
+        bilibiliDirect = store.getBoolean(KEY_BILIBILI_DIRECT, false),
     )
 
     private companion object {
@@ -72,5 +89,8 @@ class DisplaySettings @Inject constructor(@ApplicationContext context: Context) 
         const val KEY_AUTO_MEDIA = "auto_load_media_previews"
         const val KEY_QUICK_REACTIONS = "show_quick_reactions"
         const val KEY_BUBU_SCALE = "bubu_scale"
+        const val KEY_YOUTUBE_VIDEO = "youtube_video_playback"
+        const val KEY_SHOW_LISTEN_BAR = "show_listen_mini_bar"
+        const val KEY_BILIBILI_DIRECT = "listen_bilibili_direct"
     }
 }

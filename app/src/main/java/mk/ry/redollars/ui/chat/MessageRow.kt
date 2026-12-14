@@ -50,10 +50,11 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalClipboardManager
+import android.content.ClipData
+import android.content.ClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -362,12 +363,13 @@ fun MessageRow(
                                     onReply()
                                 },
                             )
-                            val clipboard = LocalClipboardManager.current
+                            val context = LocalContext.current
                             DropdownMenuItem(
                                 text = { Text("Copy") },
                                 onClick = {
                                     showQuickReact = false
-                                    clipboard.setText(AnnotatedString(m.message))
+                                    context.getSystemService(ClipboardManager::class.java)
+                                        ?.setPrimaryClip(ClipData.newPlainText("Message", m.message))
                                 },
                             )
                             if (isOwn && canModify) {
