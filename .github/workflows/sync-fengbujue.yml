@@ -1,0 +1,189 @@
+name: Sync upstream (FengBujue0104)
+
+# Runs every 6 hours and can also be triggered manually from the Actions tab.
+on:
+  schedule:
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: sync-fengbujue
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: FengBujue0104/re-dollars-Android
+  UPSTREAM_BRANCH: main
+  TARGET_BRANCH: main
+  ISSUE_LABEL: upstream-sync
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout main (full history)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TARGET_BRANCH }}
+          fetch-depth: 0
+          # Use a PAT (secret SYNC_PAT with repo + workflow scopes) if upstream
+          # modifies files under .github/workflows/; falls back to GITHUB_TOKEN.
+          token: ${{ secrets.SYNC_PAT || secrets.GITHUB_TOKEN }}
+
+      - name: Fetch upstream and check for new commits
+        id: check
+        run: |
+          git remote add fengbujue "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch fengbujue "${UPSTREAM_BRANCH}"
+
+          if git merge-base --is-ancestor "fengbujue/${UPSTREAM_BRANCH}" HEAD; then
+            echo "Already up to date with ${UPSTREAM_REPO}@${UPSTREAM_BRANCH}."
+            echo "has_updates=false" >> "$GITHUB_OUTPUT"
+          else
+            UPSTREAM_SHA=$(git rev-parse --short "fengbujue/${UPSTREAM_BRANCH}")
+            COMMIT_COUNT=$(git rev-list --count "HEAD..fengbujue/${UPSTREAM_BRANCH}")
+            echo "Found ${COMMIT_COUNT} new commit(s) from ${UPSTREAM_REPO}@${UPSTREAM_BRANCH} (tip: ${UPSTREAM_SHA})."
+            echo "has_updates=true" >> "$GITHUB_OUTPUT"
+            echo "upstream_sha=${UPSTREAM_SHA}" >> "$GITHUB_OUTPUT"
+            echo "commit_count=${COMMIT_COUNT}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Merge and push to main
+        id: merge
+        if: steps.check.outputs.has_updates == 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git log --oneline "HEAD..fengbujue/${UPSTREAM_BRANCH}" > /tmp/incoming_commits.txt
+
+          set +e
+          git merge --no-edit "fengbujue/${UPSTREAM_BRANCH}" > /tmp/merge_output.txt 2>&1
+          merge_code=$?
+          set -e
+
+          cat /tmp/merge_output.txt
+
+          if [ "$merge_code" -ne 0 ]; then
+            git diff --name-only --diff-filter=U > /tmp/conflict_files.txt || true
+            git merge --abort || true
+            echo "status=conflict" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          set +e
+          git push origin "${TARGET_BRANCH}" > /tmp/push_output.txt 2>&1
+          push_code=$?
+          set -e
+
+          cat /tmp/push_output.txt
+
+          if [ "$push_code" -ne 0 ]; then
+            echo "status=push_failed" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "status=merged" >> "$GITHUB_OUTPUT"
+
+      - name: Open or update sync issue on failure
+        if: steps.merge.outputs.status == 'conflict' || steps.merge.outputs.status == 'push_failed'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SYNC_STATUS: ${{ steps.merge.outputs.status }}
+          UPSTREAM_SHA: ${{ steps.check.outputs.upstream_sha }}
+          COMMIT_COUNT: ${{ steps.check.outputs.commit_count }}
+        run: |
+          BODY_FILE=$(mktemp)
+          MARKER="<!-- upstream-sha:${UPSTREAM_SHA} status:${SYNC_STATUS} -->"
+
+          if [ "$SYNC_STATUS" = "conflict" ]; then
+            TITLE="upstream-sync: merge conflict from ${UPSTREAM_REPO} (${UPSTREAM_SHA})"
+            {
+              echo "$MARKER"
+              echo "## 上游自动合并发生冲突"
+              echo
+              echo "尝试将 \`${UPSTREAM_REPO}@${UPSTREAM_BRANCH}\`（共 ${COMMIT_COUNT} 个新提交，最新 \`${UPSTREAM_SHA}\`）合并到 \`${TARGET_BRANCH}\` 时发生冲突，需要手动解决。"
+              echo
+              echo "- Workflow: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+              echo
+              echo "### 冲突文件"
+              echo '```'
+              if [ -s /tmp/conflict_files.txt ]; then
+                cat /tmp/conflict_files.txt
+              else
+                echo "(未检测到标准冲突文件，请查看下方合并输出)"
+              fi
+              echo '```'
+              echo
+              echo "### 上游新提交"
+              echo '```'
+              cat /tmp/incoming_commits.txt
+              echo '```'
+              echo
+              echo "### 手动解决参考命令"
+              echo '```bash'
+              echo "git remote add fengbujue https://github.com/${UPSTREAM_REPO}.git 2>/dev/null || true"
+              echo "git fetch fengbujue ${UPSTREAM_BRANCH}"
+              echo "git checkout ${TARGET_BRANCH}"
+              echo "git merge fengbujue/${UPSTREAM_BRANCH}"
+              echo "# 解决冲突后："
+              echo "git add -A && git commit && git push origin ${TARGET_BRANCH}"
+              echo '```'
+            } > "$BODY_FILE"
+          else
+            TITLE="upstream-sync: failed to push merged commits from ${UPSTREAM_REPO} (${UPSTREAM_SHA})"
+            {
+              echo "$MARKER"
+              echo "## 上游合并成功但推送失败"
+              echo
+              echo "已成功在本地合并 \`${UPSTREAM_REPO}@${UPSTREAM_BRANCH}\`（\`${UPSTREAM_SHA}\`），但推送到 \`${TARGET_BRANCH}\` 时失败。"
+              echo
+              echo "> 如果上游修改了 \`.github/workflows/\` 下的文件，默认的 \`GITHUB_TOKEN\` 没有 \`workflow\` 权限会被拒绝。可在仓库 Secrets 中添加带 \`repo\` + \`workflow\` 权限的 \`SYNC_PAT\`，或手动在本地合并并推送。"
+              echo
+              echo "- Workflow: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+              echo
+              echo "### Push 输出"
+              echo '```'
+              cat /tmp/push_output.txt
+              echo '```'
+              echo
+              echo "### 上游新提交"
+              echo '```'
+              cat /tmp/incoming_commits.txt
+              echo '```'
+            } > "$BODY_FILE"
+          fi
+
+          EXISTING=$(gh issue list --label "$ISSUE_LABEL" --state open --json number --jq '.[0].number // empty')
+          if [ -n "$EXISTING" ]; then
+            ALREADY_REPORTED=$(gh issue view "$EXISTING" --json body,comments --jq '[.body, (.comments[].body)] | join("\n")' | grep -F -- "$MARKER" || true)
+            if [ -n "$ALREADY_REPORTED" ]; then
+              echo "Issue #$EXISTING already reported ${MARKER}; skipping duplicate comment."
+            else
+              gh issue comment "$EXISTING" --body-file "$BODY_FILE"
+              echo "Updated issue #$EXISTING"
+            fi
+          else
+            gh label create "$ISSUE_LABEL" --description "Automated upstream sync alerts" --color D93F0B 2>/dev/null || true
+            gh issue create --title "$TITLE" --label "$ISSUE_LABEL" --body-file "$BODY_FILE"
+          fi
+
+      - name: Close resolved sync issue
+        if: steps.check.outputs.has_updates == 'false' || steps.merge.outputs.status == 'merged'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          EXISTING=$(gh issue list --label "$ISSUE_LABEL" --state open --json number --jq '.[0].number // empty')
+          if [ -n "$EXISTING" ]; then
+            gh issue close "$EXISTING" --comment "上游 \`${UPSTREAM_REPO}@${UPSTREAM_BRANCH}\` 已同步到 \`${TARGET_BRANCH}\`，自动关闭此提醒。"
+            echo "Closed resolved issue #$EXISTING"
+          fi
+
+      - name: Fail job on conflict or push error
+        if: steps.merge.outputs.status == 'conflict' || steps.merge.outputs.status == 'push_failed'
+        run: |
+          echo "Upstream sync failed with status: ${{ steps.merge.outputs.status }}"
+          exit 1
