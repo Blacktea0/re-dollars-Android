@@ -14,6 +14,9 @@ plugins {
 // build green until app/google-services.json exists.
 if (file("google-services.json").exists()) {
     apply(plugin = "com.google.gms.google-services")
+    if (!file("src/debug/google-services.json").exists()) {
+        tasks.matching { it.name == "processDebugGoogleServices" }.configureEach { enabled = false }
+    }
 }
 
 android {
@@ -24,8 +27,8 @@ android {
         applicationId = "mk.ry.redollars"
         minSdk = 26
         targetSdk = 36
-        versionCode = 6
-        versionName = "1.4.1"
+        versionCode = 29
+        versionName = "1.8.0"
     }
 
     signingConfigs {
@@ -45,6 +48,11 @@ android {
     }
 
     buildTypes {
+        debug {
+            applicationIdSuffix = ".debug"
+            versionNameSuffix = "-测试版-debug02"
+            signingConfig = signingConfigs.getByName("debug")
+        }
         release {
             isMinifyEnabled = false
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
@@ -94,6 +102,7 @@ dependencies {
     implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-core")
+    implementation("androidx.compose.material:material-icons-extended")
     debugImplementation("androidx.compose.ui:ui-tooling")
 
     implementation("com.squareup.okhttp3:okhttp:5.4.0")
@@ -108,6 +117,11 @@ dependencies {
     // HTTPS/HTTP-2 video; media3 uses a robust HTTP stack + broad codec support.
     implementation("androidx.media3:media3-exoplayer:1.8.0")
     implementation("androidx.media3:media3-ui:1.8.0")
+    implementation("androidx.media3:media3-datasource-okhttp:1.8.0")
+    // Disk cache (SimpleCache/CacheDataSource) for chat video replays; same version.
+    implementation("androidx.media3:media3-datasource:1.8.0")
+    implementation("androidx.media3:media3-database:1.8.0")
+    implementation("androidx.media3:media3-session:1.8.0")
 
     implementation("androidx.room:room-runtime:2.8.4")
     implementation("androidx.room:room-ktx:2.8.4")
@@ -127,4 +141,11 @@ dependencies {
     implementation("androidx.security:security-crypto:1.0.0")
 
     testImplementation("junit:junit:4.13.2")
+}
+
+// Changing the opt-in must invalidate Gradle's cached test result.
+tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
+    val live = providers.environmentVariable("LIVE_CERT_TESTS").orElse("false")
+    inputs.property("liveCertTests", live)
+    outputs.upToDateWhen { live.get() != "true" }
 }

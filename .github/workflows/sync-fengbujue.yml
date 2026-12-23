@@ -157,6 +157,14 @@ jobs:
             } > "$BODY_FILE"
           fi
 
+          cat "$BODY_FILE" >> "$GITHUB_STEP_SUMMARY"
+
+          HAS_ISSUES=$(gh api "repos/${GITHUB_REPOSITORY}" --jq '.has_issues // false' 2>/dev/null || echo "false")
+          if [ "$HAS_ISSUES" != "true" ]; then
+            echo "Issues are disabled on ${GITHUB_REPOSITORY}; wrote report to job summary instead."
+            exit 0
+          fi
+
           EXISTING=$(gh issue list --label "$ISSUE_LABEL" --state open --json number --jq '.[0].number // empty')
           if [ -n "$EXISTING" ]; then
             ALREADY_REPORTED=$(gh issue view "$EXISTING" --json body,comments --jq '[.body, (.comments[].body)] | join("\n")' | grep -F -- "$MARKER" || true)
@@ -176,6 +184,12 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          HAS_ISSUES=$(gh api "repos/${GITHUB_REPOSITORY}" --jq '.has_issues // false' 2>/dev/null || echo "false")
+          if [ "$HAS_ISSUES" != "true" ]; then
+            echo "Issues are disabled on ${GITHUB_REPOSITORY}; skipping issue cleanup."
+            exit 0
+          fi
+
           EXISTING=$(gh issue list --label "$ISSUE_LABEL" --state open --json number --jq '.[0].number // empty')
           if [ -n "$EXISTING" ]; then
             gh issue close "$EXISTING" --comment "上游 \`${UPSTREAM_REPO}@${UPSTREAM_BRANCH}\` 已同步到 \`${TARGET_BRANCH}\`，自动关闭此提醒。"

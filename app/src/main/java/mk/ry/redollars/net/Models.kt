@@ -96,6 +96,7 @@ data class ReplyDetails(
     val avatar: String = "",
     val content: String = "",
     val firstImage: String? = null,
+    val firstImageMasked: Boolean = false,
 )
 
 @Serializable

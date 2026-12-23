@@ -1,6 +1,12 @@
 package mk.ry.redollars.net
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlin.coroutines.resume
+import java.io.IOException
+import okhttp3.Call
+import okhttp3.Callback
+import okhttp3.Response
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -31,16 +37,16 @@ class UploadApi(base: OkHttpClient) {
         .build()
 
     /** [filePart] carries its own content type; it is streamed, never buffered whole.
-     *  Image uploads self-heal when the bearer token is stale/expired: the upload
-     *  server accepts anonymous (no-header) image uploads, so a 401/timeout with the
-     *  header falls back to one retry without it. */
+     *  Image uploads retry once without the bearer token only on HTTP 401 or 403.
+     *  Other failures, including timeouts and error text that merely contains "auth",
+     *  are returned as-is so a non-auth error cannot turn into an anonymous upload. */
     suspend fun uploadImage(filePart: RequestBody, fileName: String, token: String?): UploadResult {
         if (token != null) {
             val first = upload(Config.UPLOAD_API_URL, "image", filePart, fileName, token)
             if (first.url != null) return first
             // Only retry anonymously on auth failures, not on network/timeout where first may have succeeded
-            val msg = first.error.orEmpty().lowercase()
-            val isAuthError = "401" in msg || "403" in msg || "unauthorized" in msg || "forbidden" in msg || "auth" in msg
+            val msg = first.error.orEmpty()
+            val isAuthError = msg == "HTTP 401" || msg == "HTTP 403"
             if (!isAuthError) return first
             return upload(Config.UPLOAD_API_URL, "image", filePart, fileName, null)
         }
@@ -69,19 +75,36 @@ class UploadApi(base: OkHttpClient) {
             .apply { if (token != null) header("Authorization", "Bearer $token") }
             .post(body)
             .build()
-        runCatching {
-            client.newCall(req).execute().use { res ->
-                val text = res.body?.string().orEmpty()
-                val json = runCatching { AppJson.parseToJsonElement(text) }.getOrNull()
-                val statusFalse = ((json as? JsonObject)?.get("status") as? JsonPrimitive)?.contentOrNull == "false"
-                val url = json?.let { findUploadUrl(it) }
-                when {
-                    !res.isSuccessful -> UploadResult(error = errorMessage(json) ?: "HTTP ${res.code}")
-                    statusFalse || url == null -> UploadResult(error = errorMessage(json) ?: "No URL in response")
-                    else -> UploadResult(url = absolute(url))
+        suspendCancellableCoroutine { continuation ->
+            val call = client.newCall(req)
+            continuation.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    continuation.resume(UploadResult(error = e.message ?: "Network error"))
                 }
-            }
-        }.getOrElse { UploadResult(error = it.message ?: "Network error") }
+
+                override fun onResponse(call: Call, response: Response) {
+                    val result = try {
+                        response.use { parseResponse(it) }
+                    } catch (e: Exception) {
+                        UploadResult(error = e.message ?: "Network error")
+                    }
+                    continuation.resume(result)
+                }
+            })
+        }
+    }
+
+    private fun parseResponse(res: Response): UploadResult {
+        val text = res.body.string()
+        val json = runCatching { AppJson.parseToJsonElement(text) }.getOrNull()
+        val statusFalse = ((json as? JsonObject)?.get("status") as? JsonPrimitive)?.contentOrNull == "false"
+        val url = json?.let { findUploadUrl(it) }
+        return when {
+            !res.isSuccessful -> UploadResult(error = errorMessage(json) ?: "HTTP ${res.code}")
+            statusFalse || url == null -> UploadResult(error = errorMessage(json) ?: "No URL in response")
+            else -> UploadResult(url = absolute(url))
+        }
     }
 
     /** The server answers in a few shapes ({url}, {data:{url}}, {data:{links:{url}}}…);

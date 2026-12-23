@@ -1,5 +1,7 @@
 package mk.ry.redollars.ui.chat
 
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -8,19 +10,24 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
+import mk.ry.redollars.ui.common.StableModalBottomSheet
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import mk.ry.redollars.data.BubuScale
 import mk.ry.redollars.data.DisplayPrefs
+import mk.ry.redollars.listen.ListenYoutubeAuth
+import mk.ry.redollars.ui.listen.YoutubeLoginButtons
 
 /** Interface display settings (opened from the top-bar overflow menu). Each toggle maps
  *  to one [DisplayPrefs] field and takes effect on the message list immediately. */
@@ -31,8 +38,14 @@ fun DisplaySettingsSheet(
     onChange: ((DisplayPrefs) -> DisplayPrefs) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    ModalBottomSheet(onDismissRequest = onDismiss) {
-        Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp).padding(bottom = 24.dp)) {
+    StableModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 8.dp)
+                .padding(bottom = 24.dp),
+        ) {
             Text(
                 text = "界面设置",
                 style = MaterialTheme.typography.titleMedium,
@@ -80,6 +93,73 @@ fun DisplaySettingsSheet(
                 onSelect = { v -> onChange { it.copy(bubuScale = v) } },
             )
         }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ListenSettingsSheet(
+    prefs: DisplayPrefs,
+    onChange: ((DisplayPrefs) -> DisplayPrefs) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    StableModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 8.dp)
+                .padding(bottom = 24.dp),
+        ) {
+            Text(
+                text = "一起听设置",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+            )
+            SwitchRow(
+                title = "YouTube 播放（只放声音）",
+                caption = "打开后，一起听里的 YouTube 曲目用官方播放器放声音并对时，App 内不显示视频画面。关闭时 YouTube 曲目不出声，仍可打开 YouTube 链接。默认关闭。",
+                checked = prefs.youtubeVideoPlayback,
+                onChecked = { v -> onChange { it.copy(youtubeVideoPlayback = v) } },
+            )
+            YoutubeLoginRow()
+            SwitchRow(
+                title = "B 站直连优先",
+                caption = "打开后，一起听里的 B 站曲目由手机直接向 B 站取音频流（无需登录），任何失败都会立刻回退到服务器缓存，本曲不再重试直连。关闭时只用服务器缓存（更稳）。默认关闭。",
+                checked = prefs.bilibiliDirect,
+                onChecked = { v -> onChange { it.copy(bilibiliDirect = v) } },
+            )
+            SwitchRow(
+                title = "显示一起听顶栏",
+                caption = "关闭后隐藏聊天标题栏下方的迷你条，不会停止收听。仍可从主菜单进入一起听。",
+                checked = prefs.showListenMiniBar,
+                onChecked = { v -> onChange { it.copy(showListenMiniBar = v) } },
+            )
+        }
+    }
+}
+
+/** Experimental: sign in to YouTube so the player can get past YouTube's bot check (error 150). */
+@Composable
+private fun YoutubeLoginRow() {
+    val loggedIn by ListenYoutubeAuth.loggedIn.collectAsState()
+    LaunchedEffect(Unit) { ListenYoutubeAuth.refresh() }
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 8.dp),
+    ) {
+        Text("YouTube 登录（实验）", style = MaterialTheme.typography.bodyLarge)
+        Text(
+            text = (if (loggedIn) "状态：已有 YouTube 登录 Cookie。" else "状态：未登录。") +
+                "播放器报错 150（机器人验证）时可以试试登录。使用 Google 官方登录页，App 不读取、保存或上传账号密码和 Cookie；" +
+                "若 Google 拦截内嵌浏览器登录，该功能无法使用。本APP不承担账号相关潜在风险。",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(top = 2.dp),
+        )
+        YoutubeLoginButtons(loggedIn)
     }
 }
 

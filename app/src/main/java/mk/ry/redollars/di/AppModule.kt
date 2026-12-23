@@ -9,12 +9,12 @@ import dagger.Provides
 import dagger.hilt.InstallIn
 import dagger.hilt.android.qualifiers.ApplicationContext
 import dagger.hilt.components.SingletonComponent
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import mk.ry.redollars.data.db.AppDatabase
 import mk.ry.redollars.data.db.MessageDao
-import okhttp3.CertificatePinner
 import okhttp3.OkHttpClient
 import java.util.concurrent.TimeUnit
 import javax.inject.Qualifier
@@ -29,51 +29,14 @@ annotation class ApplicationScope
 @InstallIn(SingletonComponent::class)
 object AppModule {
 
-    /**
-     * Certificate pinning strategy (third-party client — we do not control *.ry.mk / auth.ry.mk):
-     *
-     * - Prefer long-lived Let's Encrypt **intermediates** (YE1 / YE2). OkHttp accepts a
-     *   connection if ANY cert in the presented chain matches a pin, so intermediate pins
-     *   survive routine leaf rotations without an app update.
-     * - Do **not** pin LE leaf SPKIs for hosts we do not operate; leaves rotate every ~60–90
-     *   days with no advance notice to us.
-     * - Dual-pin (old+new intermediate) only when *we* ship an app during a known LE
-     *   intermediate migration — never as coordination with server owners.
-     * - bgm.tv / lain.bgm.tv: keep the current leaf + YE1 (still matching), plus YE2 as a
-     *   durable backup for LE's random intermediate selection.
-     *
-     * Keep OkHttp host pins and [network_security_config.xml] conceptually in sync: NSC may
-     * use one shared pin-set that is a **superset** of all pins here.
-     *
-     * See docs/certificate-pinning.md.
-     */
+    // Third-party issuers can rotate. Keep platform trust and OkHttp hostname checks.
     @Provides
     @Singleton
     fun provideOkHttp(): OkHttpClient {
-        // Pins must be string literals (tools/verify-certificate-pins.py parses .add(...)).
-        // YE1: brzvtCELCIZUo4sD/qPX0ccRtPsd3DY6RfmxpOU9oB4=
-        // YE2: s/tdAOmUzd8syaTuqfgGvFcn6DzA5Cmb+Vby1ST+U3Y=  (letsencrypt.org/certs/gen-y/int-ye2.pem)
-        val pinner = CertificatePinner.Builder()
-            // Backend hosts we do not control: YE1 + YE2 intermediates only
-            .add("rd.ry.mk", "sha256/brzvtCELCIZUo4sD/qPX0ccRtPsd3DY6RfmxpOU9oB4=")
-            .add("rd.ry.mk", "sha256/s/tdAOmUzd8syaTuqfgGvFcn6DzA5Cmb+Vby1ST+U3Y=")
-            .add("up.ry.mk", "sha256/brzvtCELCIZUo4sD/qPX0ccRtPsd3DY6RfmxpOU9oB4=")
-            .add("up.ry.mk", "sha256/s/tdAOmUzd8syaTuqfgGvFcn6DzA5Cmb+Vby1ST+U3Y=")
-            .add("auth.ry.mk", "sha256/brzvtCELCIZUo4sD/qPX0ccRtPsd3DY6RfmxpOU9oB4=")
-            .add("auth.ry.mk", "sha256/s/tdAOmUzd8syaTuqfgGvFcn6DzA5Cmb+Vby1ST+U3Y=")
-            // Bangumi: current leaf + YE1/YE2
-            .add("bgm.tv", "sha256/eTHuRU78dJxZftsRBfCUU0cRPMW/iJKDCgMLoZkQerE=")
-            .add("bgm.tv", "sha256/brzvtCELCIZUo4sD/qPX0ccRtPsd3DY6RfmxpOU9oB4=")
-            .add("bgm.tv", "sha256/s/tdAOmUzd8syaTuqfgGvFcn6DzA5Cmb+Vby1ST+U3Y=")
-            .add("lain.bgm.tv", "sha256/eTHuRU78dJxZftsRBfCUU0cRPMW/iJKDCgMLoZkQerE=")
-            .add("lain.bgm.tv", "sha256/brzvtCELCIZUo4sD/qPX0ccRtPsd3DY6RfmxpOU9oB4=")
-            .add("lain.bgm.tv", "sha256/s/tdAOmUzd8syaTuqfgGvFcn6DzA5Cmb+Vby1ST+U3Y=")
-            .build()
         return OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
             .pingInterval(0, TimeUnit.SECONDS) // the WS layer sends its own JSON heartbeat
-            .certificatePinner(pinner)
             .build()
     }
 
@@ -112,9 +75,13 @@ object AppModule {
                 }
             }
             encrypted
-        } catch (_: Exception) {
-            // Fallback to plain on devices where Keystore is broken
-            context.getSharedPreferences("redollars", Context.MODE_PRIVATE)
+        } catch (e: Exception) {
+            // Do not fall back to the plaintext "redollars" store. A broken
+            // Keystore must not leave dollars_auth_token readable on disk.
+            throw IllegalStateException(
+                "Encrypted preferences are required; refusing to store the auth token in plaintext",
+                e,
+            )
         }
     }
 
@@ -125,5 +92,9 @@ object AppModule {
     @Singleton
     @ApplicationScope
     fun provideApplicationScope(): CoroutineScope =
-        CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        CoroutineScope(
+            SupervisorJob() + Dispatchers.Default + CoroutineExceptionHandler { _, throwable ->
+                android.util.Log.e("Redollars", "Uncaught in ApplicationScope", throwable)
+            },
+        )
 }

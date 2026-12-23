@@ -1,5 +1,7 @@
 package mk.ry.redollars.ui.render
 
+import okio.sink
+import okio.buffer
 import android.content.Context
 import android.media.AudioAttributes
 import android.media.MediaCodec
@@ -72,7 +74,7 @@ val LocalAudioPlayer = staticCompositionLocalOf<AudioPlayer?> { null }
 @Singleton
 class AudioPlayer @Inject constructor(
     private val http: OkHttpClient,
-    @param:ApplicationContext context: Context,
+    @ApplicationContext context: Context,
     @param:ApplicationScope private val scope: CoroutineScope,
 ) {
     private val cacheDir = File(context.cacheDir, "audio").apply { mkdirs() }
@@ -133,8 +135,8 @@ class AudioPlayer @Inject constructor(
                         if (!res.isSuccessful) return@runCatching null
                         val tmp = File.createTempFile("dl-", ".part", cacheDir)
                         try {
-                            res.body?.byteStream()?.use { input ->
-                                tmp.outputStream().use { input.copyTo(it) }
+                            tmp.sink().buffer().use { output ->
+                                mk.ry.redollars.copyUpload(res.body.source(), output, 20L * 1024 * 1024)
                             }
                             if (tmp.length() == 0L || tmp.length() > 20 * 1024 * 1024 || !tmp.renameTo(file)) return@runCatching null
                         } finally {

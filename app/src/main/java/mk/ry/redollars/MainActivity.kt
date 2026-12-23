@@ -6,8 +6,8 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
+import android.os.SystemClock
 import dagger.hilt.android.AndroidEntryPoint
-import android.webkit.WebView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -32,12 +32,13 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LifecycleStartEffect
-import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import javax.inject.Inject
 import mk.ry.redollars.bmo.BmoRenderer
 import mk.ry.redollars.bmo.LocalBmoRenderer
@@ -50,6 +51,8 @@ import mk.ry.redollars.ui.render.LocalAudioPlayer
 import mk.ry.redollars.ui.render.LocalImageViewer
 import mk.ry.redollars.ui.theme.RedollarsTheme
 
+private const val SPLASH_MAX_HOLD_MS = 2500L
+
 @AndroidEntryPoint
 class MainActivity : ComponentActivity() {
     @Inject lateinit var bmoRenderer: BmoRenderer
@@ -59,11 +62,23 @@ class MainActivity : ComponentActivity() {
     private val notificationPermission =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) {}
 
+    // Flipped true once the chat's first content frame has rendered; gates splash dismissal.
+    private var contentDrawn = false
+
     override fun onCreate(savedInstanceState: Bundle?) {
         // Must run before super.onCreate(): shows the branded splash during cold start,
         // then swaps to postSplashScreenTheme (Theme.Redollars) at the first frame.
-        installSplashScreen()
+        val splash = installSplashScreen()
         super.onCreate(savedInstanceState)
+
+        // Hold the splash until the chat has actually drawn its first frame (set from
+        // RedollarsApp below), so we go straight from the branded splash to content with
+        // no blank window-background frames in between. Hard-capped so a stall can never
+        // trap the user on the splash — after the cap we reveal whatever has rendered.
+        val splashStart = SystemClock.uptimeMillis()
+        splash.setKeepOnScreenCondition {
+            !contentDrawn && SystemClock.uptimeMillis() - splashStart < SPLASH_MAX_HOLD_MS
+        }
 
         enableEdgeToEdge()
         if (Build.VERSION.SDK_INT >= 33 &&
@@ -72,7 +87,7 @@ class MainActivity : ComponentActivity() {
             notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
         consumeJumpIntent(intent)
-        setContent { RedollarsApp(bmoRenderer, audioPlayer) }
+        setContent { RedollarsApp(bmoRenderer, audioPlayer, onContentDrawn = { contentDrawn = true }) }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -93,13 +108,13 @@ class MainActivity : ComponentActivity() {
 private fun RedollarsApp(
     bmoRenderer: BmoRenderer,
     audioPlayer: AudioPlayer,
+    onContentDrawn: () -> Unit = {},
 ) {
     RedollarsTheme {
         Surface(modifier = Modifier.fillMaxSize()) {
             val vm: ChatViewModel = hiltViewModel()
             LaunchedEffect(Unit) { vm.start() }
 
-            var webView by remember { mutableStateOf<WebView?>(null) }
             var lightboxUrl by remember { mutableStateOf<String?>(null) }
             var pendingDownloadUrl by remember { mutableStateOf<String?>(null) }
             val context = LocalContext.current
@@ -115,19 +130,16 @@ private fun RedollarsApp(
                 pendingDownloadUrl = null
             }
 
+            LaunchedEffect(Unit) {
+                withFrameNanos { }
+                onContentDrawn()
+            }
+
             LifecycleStartEffect(Unit) {
                 vm.setForeground(true)
                 onStopOrDispose { vm.setForeground(false) }
             }
 
-            // The VM requests the rymk-auth flow after login when no valid backend token
-            // is stored; drive it in the (now visible) login WebView.
-            // Also re-run when webView becomes available so rotation/recreation doesn't drop it.
-            LaunchedEffect(vm.oauthRequestUrl, webView) {
-                val url = vm.oauthRequestUrl ?: return@LaunchedEffect
-                val wv = webView ?: return@LaunchedEffect
-                wv.loadUrl(url)
-            }
             CompositionLocalProvider(
                 LocalImageViewer provides { url -> lightboxUrl = url },
                 LocalBmoRenderer provides bmoRenderer,
@@ -138,29 +150,75 @@ private fun RedollarsApp(
                         ChatScreen(
                             vm = vm,
                             onSend = { text ->
-                                if (vm.editing != null) vm.submitEdit(text) else vm.sendMessage(text)
+                                if (vm.editing != null) vm.submitEdit(text) else vm.send(text)
                             },
                             onOpenLogin = { vm.showLogin = true },
                         )
                     }
 
-                    // Only interactive login creates Chromium; normal startup and posting use HTTP.
-                    if (vm.showLogin) {
-                        androidx.compose.runtime.DisposableEffect(Unit) {
-                            onDispose { webView?.destroy(); webView = null }
+                    if (vm.showLogin && !vm.loginError) {
+                        androidx.compose.runtime.key(vm.loginAttempt) {
+                            mk.ry.redollars.ui.BangumiWebView(
+                                oauthUrl = vm.oauthRequestUrl,
+                                onFailure = { vm.loginError = true },
+                                onResult = vm::onLoggedIn,
+                                onLog = vm::externalLog,
+                                onAuthToken = vm::onAuthToken,
+                                onIgnoreList = vm::onIgnoreUsers,
+                            )
                         }
-                        mk.ry.redollars.ui.BangumiWebView(
-                            visible = vm.showLogin,
-                            onCreated = { webView = it },
-                            onResult = vm::onLoggedIn,
-                            onCookies = vm::onBangumiCookies,
-                            onLog = vm::externalLog,
-                            onAuthToken = vm::onAuthToken,
-                            onIgnoreList = vm::onIgnoreUsers,
-                            modifier = Modifier.align(Alignment.TopStart),
+                    }
+                    if (vm.showLogin && vm.loginError) {
+                        androidx.compose.material3.Text(
+                            "登录页加载失败，请检查网络或系统 WebView。\n点左上角重试，或点右上角返回聊天。",
+                            modifier = Modifier.align(Alignment.Center).padding(24.dp),
                         )
                     }
-
+                    if (vm.showLogin && !vm.loginError) {
+                        mk.ry.redollars.ui.LoginAuthHintCard(
+                            hint = mk.ry.redollars.auth.LoginAuthPolicy.overlayHint(
+                                loggedIn = vm.session != null,
+                                stage = vm.authStage,
+                                timedOut = vm.authTimedOut,
+                                resumed = vm.authResumedFromLastRun,
+                            ),
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .statusBarsPadding()
+                                .padding(start = 60.dp, end = 60.dp, top = 6.dp),
+                        )
+                    }
+                    var confirmCloseLogin by remember(vm.showLogin) { mutableStateOf(false) }
+                    if (confirmCloseLogin && vm.showLogin) {
+                        androidx.compose.material3.AlertDialog(
+                            onDismissRequest = { confirmCloseLogin = false },
+                            title = { androidx.compose.material3.Text("组件授权还没完成") },
+                            text = {
+                                androidx.compose.material3.Text(
+                                    "现在关闭的话，暂时无法编辑和接收推送。" +
+                                        "之后可以在主界面顶部点「继续授权」完成。确定关闭吗？",
+                                )
+                            },
+                            confirmButton = {
+                                androidx.compose.material3.TextButton(onClick = { confirmCloseLogin = false }) {
+                                    androidx.compose.material3.Text("继续等待")
+                                }
+                            },
+                            dismissButton = {
+                                androidx.compose.material3.TextButton(onClick = {
+                                    confirmCloseLogin = false
+                                    vm.dismissLogin()
+                                }) { androidx.compose.material3.Text("仍然关闭") }
+                            },
+                        )
+                    }
+                    androidx.activity.compose.BackHandler(enabled = vm.showLogin && !confirmCloseLogin) {
+                        if (mk.ry.redollars.auth.LoginAuthPolicy.confirmClose(vm.session != null, vm.authStage)) {
+                            confirmCloseLogin = true
+                        } else {
+                            vm.dismissLogin()
+                        }
+                    }
                     if (vm.showLogin) {
                         FilledTonalIconButton(
                             onClick = vm::retryAuth,
@@ -172,7 +230,13 @@ private fun RedollarsApp(
                             Icon(Icons.Filled.Refresh, contentDescription = "刷新登录页")
                         }
                         FilledTonalIconButton(
-                            onClick = vm::dismissLogin,
+                            onClick = {
+                                if (mk.ry.redollars.auth.LoginAuthPolicy.confirmClose(vm.session != null, vm.authStage)) {
+                                    confirmCloseLogin = true
+                                } else {
+                                    vm.dismissLogin()
+                                }
+                            },
                             modifier = Modifier
                                 .align(Alignment.TopEnd)
                                 .statusBarsPadding()
